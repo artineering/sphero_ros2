@@ -20,7 +20,6 @@ from rclpy.node import Node
 from rclpy.executors import MultiThreadedExecutor
 from std_msgs.msg import String
 from sensor_msgs.msg import BatteryState
-from sphero_instance_controller.msg import SpheroSensor
 
 from flask import Flask
 from flask_socketio import SocketIO, emit
@@ -56,11 +55,12 @@ class SpheroInstanceWebSocketServer(Node):
         self.device_controller_process: Optional[subprocess.Popen] = None
         self.task_controller_process: Optional[subprocess.Popen] = None
         self.sm_controller_process: Optional[subprocess.Popen] = None
+        self.recorder_process: Optional[subprocess.Popen] = None
         self.controller_ready = False
 
-        # Latest data cache
+        # Latest data cache. latest_state feeds the console's state_update and
+        # is assembled from /status (link + battery) and /motion_cmd (motion).
         self.latest_state: Dict[str, Any] = {}
-        self.latest_sensors: Dict[str, Any] = {}
         self.latest_battery: Dict[str, Any] = {'percentage': 0, 'voltage': 0}
         self.latest_status: Dict[str, Any] = {}
         self.latest_task_status: Dict[str, Any] = {}
@@ -81,17 +81,10 @@ class SpheroInstanceWebSocketServer(Node):
 
     def _create_subscribers(self):
         """Create all ROS subscribers for namespaced topics."""
-        self.state_sub = self.create_subscription(
+        self.motion_cmd_sub = self.create_subscription(
             String,
-            f'{self.topic_prefix}/state',
-            self.state_callback,
-            10
-        )
-
-        self.sensor_sub = self.create_subscription(
-            SpheroSensor,
-            f'{self.topic_prefix}/sensors',
-            self.sensor_callback,
+            f'{self.topic_prefix}/motion_cmd',
+            self.motion_cmd_callback,
             10
         )
 
@@ -206,57 +199,18 @@ class SpheroInstanceWebSocketServer(Node):
 
     # ===== Callbacks =====
 
-    def state_callback(self, msg: String):
-        """Handle state updates."""
-        try:
-            self.latest_state = json.loads(msg.data)
-            self.last_message_time = time.time()
-            # Emit to websocket clients
-            if hasattr(self, 'socketio'):
-                self.socketio.emit('state_update', self.latest_state)
-                self.get_logger().debug(f'Emitted state_update: {self.latest_state.get("toy_name", "unknown")}')
-            else:
-                self.get_logger().warn('state_callback: socketio not available yet')
-        except json.JSONDecodeError as e:
-            self.get_logger().error(f'Failed to parse state JSON: {e}')
-        except Exception as e:
-            self.get_logger().error(f'Error in state_callback: {e}')
+    def _emit_state(self, **fields):
+        """Merge fields into latest_state and push it to websocket clients."""
+        self.latest_state.update(fields)
+        if hasattr(self, 'socketio'):
+            self.socketio.emit('state_update', self.latest_state)
 
-    def sensor_callback(self, msg: SpheroSensor):
-        """Handle sensor updates."""
+    def motion_cmd_callback(self, msg: String):
+        """Handle commanded motion (speed / heading / is_moving)."""
         try:
-            # Convert SpheroSensor message to dict
-            sensor_data = {
-                'accelerometer': {
-                    'x': msg.accel_x,
-                    'y': msg.accel_y,
-                    'z': msg.accel_z
-                },
-                'gyroscope': {
-                    'x': msg.gyro_x,
-                    'y': msg.gyro_y,
-                    'z': msg.gyro_z
-                },
-                'orientation': {
-                    'pitch': msg.pitch,
-                    'roll': msg.roll,
-                    'yaw': msg.yaw
-                },
-                'velocity': {
-                    'x': msg.velocity_x,
-                    'y': msg.velocity_y
-                },
-                'position': {
-                    'x': msg.x,
-                    'y': msg.y
-                }
-            }
-            self.latest_sensors = sensor_data
-            # Emit to websocket clients
-            if hasattr(self, 'socketio'):
-                self.socketio.emit('sensor_update', sensor_data)
-        except Exception as e:
-            self.get_logger().error(f'Error in sensor_callback: {e}')
+            self._emit_state(motion=json.loads(msg.data))
+        except json.JSONDecodeError:
+            pass
 
     def battery_callback(self, msg: BatteryState):
         """Handle battery updates."""
@@ -277,7 +231,13 @@ class SpheroInstanceWebSocketServer(Node):
             # Emit to websocket clients
             if hasattr(self, 'socketio'):
                 self.socketio.emit('status_update', self.latest_status)
-        except json.JSONDecodeError:
+            state = {'toy_name': self.sphero_name,
+                     'connection_state': self.latest_status.get('connection_state')}
+            if isinstance(self.latest_status.get('battery'), dict):
+                state['battery'] = {**self.latest_status['battery'],
+                                    'voltage': self.latest_battery.get('voltage')}
+            self._emit_state(**state)
+        except (json.JSONDecodeError, AttributeError):
             pass
 
     def task_status_callback(self, msg: String):
@@ -389,6 +349,14 @@ class SpheroInstanceWebSocketServer(Node):
                 '--ros-args', '-p', f'sphero_name:={self.sphero_name}'
             ], stdout=None, stderr=None, preexec_fn=os.setpgrp)  # Create new process group
 
+            # Start run recorder (rosbag configure/start/end/publish services)
+            self.get_logger().info('Launching Run Recorder...')
+            self.recorder_process = subprocess.Popen([
+                'ros2', 'run', 'sphero_instance_controller',
+                'sphero_instance_recorder_node.py',
+                '--ros-args', '-p', f'sphero_name:={self.sphero_name}'
+            ], stdout=None, stderr=None, preexec_fn=os.setpgrp)  # Create new process group
+
             self.controller_ready = True
             self.get_logger().info('='*70)
             self.get_logger().info(f'✅ ALL CONTROLLERS LAUNCHED FOR {self.sphero_name}')
@@ -405,7 +373,8 @@ class SpheroInstanceWebSocketServer(Node):
 
         for process in [self.device_controller_process,
                        self.task_controller_process,
-                       self.sm_controller_process]:
+                       self.sm_controller_process,
+                       self.recorder_process]:
             if process:
                 try:
                     # Send SIGTERM to process group to ensure child processes are also terminated
@@ -721,8 +690,6 @@ def create_flask_app(node: SpheroInstanceWebSocketServer):
         emit('status_update', node.get_status())
         if node.latest_state:
             emit('state_update', node.latest_state)
-        if node.latest_sensors:
-            emit('sensor_update', node.latest_sensors)
         if node.latest_battery:
             emit('battery_update', node.latest_battery)
         if node.latest_task_status:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Hardware-free unit tests for FleetNode's /status, /device_error and /sensors
+Hardware-free unit tests for FleetNode's /status and /device_error
 handling of the explicit connection_state contract. The unbound methods are
 bound to a minimal stub (robots dict + lock + _entry) -- no rclpy init.
 """
@@ -10,6 +10,7 @@ import json
 import threading
 import types
 
+import pytest
 from std_msgs.msg import String
 
 from multirobot_webserver.multirobot_webapp import FleetNode
@@ -41,11 +42,6 @@ def _status(node, state, **extra):
     FleetNode._on_status(node, NAME, _str(payload))
 
 
-def _sensor(node):
-    msg = types.SimpleNamespace(battery_percentage=80, yaw=90)
-    FleetNode._on_sensor(node, NAME, msg)
-
-
 def test_reconnecting_marks_down_and_zeroes_last_seen():
     node = _node(last_seen=123.0)
     _status(node, 'reconnecting')
@@ -57,19 +53,19 @@ def test_reconnecting_marks_down_and_zeroes_last_seen():
 
 def test_non_connected_status_does_not_touch_battery():
     node = _node()
-    _status(node, 'reconnecting')
-    _status(node, 'disconnected')
+    for state in ('reconnecting', 'disconnected', 'initializing', 'connecting'):
+        _status(node, state, battery={'percentage': 7})
     assert node.robots[NAME]['battery'] == 50
 
 
-def test_late_sensor_cannot_resurrect_link_down():
-    for state in ('reconnecting', 'disconnected'):
-        node = _node()
-        _status(node, state)
-        _sensor(node)
-        entry = node.robots[NAME]
-        assert entry['last_seen'] == 0.0
-        assert entry['link_state'] == state
+def test_connected_status_sets_battery():
+    node = _node()
+    _status(node, 'connected', battery={'percentage': 80, 'health': 'GOOD'})
+    assert node.robots[NAME]['battery'] == 80
+    # Malformed battery fields leave the last value alone.
+    _status(node, 'connected')            # battery=3 (not a dict)
+    _status(node, 'connected', battery={})
+    assert node.robots[NAME]['battery'] == 80
 
 
 def test_connected_clears_down_state():
@@ -79,8 +75,6 @@ def test_connected_clears_down_state():
     entry = node.robots[NAME]
     assert entry['link_state'] == 'connected'
     assert entry['last_seen'] > 0.0
-    _sensor(node)
-    assert entry['battery'] == 80
 
 
 def test_legacy_heartbeat_refreshes_last_seen():
@@ -304,11 +298,21 @@ def test_localization_sets_heading_and_keeps_it_without_a_fix():
     assert entry['heading'] == -135 and entry['x'] == 1.2
 
 
-def test_sensors_no_longer_override_heading():
-    node = _node()
-    entry = node.robots[NAME]
-    entry.update(x=0.0, y=0.0, heading=0)
-    FleetNode._on_localization(node, NAME, _pose(yaw_deg=30.0))
-    _sensor(node)  # yaw=90, battery=80
-    assert entry['heading'] == 30
-    assert entry['battery'] == 80
+NOW = 10000.0
+
+
+@pytest.mark.parametrize('entry,expected', [
+    ({'link_state': 'disconnected', 'last_seen': NOW}, 'disconnected'),
+    ({'link_state': 'reconnecting', 'link_state_at': NOW - 1.0},
+     'reconnecting'),
+    ({'link_state': 'connecting', 'link_state_at': NOW - 1.0,
+      'added_at': NOW - 1000.0}, 'connecting'),
+    ({'link_state': 'connected', 'last_seen': NOW - 2.0}, 'running'),
+    ({'link_state': None, 'last_seen': 0.0, 'added_at': NOW - 10.0},
+     'connecting'),
+    ({'link_state': None, 'last_seen': 0.0, 'added_at': NOW - 1000.0},
+     'failed'),
+])
+def test_fleet_robot_status(entry, expected):
+    from multirobot_webserver.multirobot_webapp import fleet_robot_status
+    assert fleet_robot_status(entry, NOW) == expected

@@ -58,3 +58,6 @@ recordings/.current
 recordings/.pid
 # rosbag2 mcap files (patrol bag is ~380 MB; over the GitHub 100 MB limit)
 recordings/**/*.mcap
+
+# Run recorder bags (sphero_instance_recorder_node publish_dir)
+recordings/runs/

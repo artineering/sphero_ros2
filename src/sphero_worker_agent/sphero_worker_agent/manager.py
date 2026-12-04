@@ -9,10 +9,15 @@ invocation the coordinator's add_sphero uses today. The websocket server
 self-launches its three controllers, so the unit of placement is one Sphero ->
 one 4-process tree on this host.
 
-Teardown reuses the proven process-group pattern (os.killpg with
-SIGTERM -> SIGKILL after a timeout) so the whole tree -- including the
-controllers spawned in their own process groups -- is released cleanly and the
-BLE link is dropped deterministically.
+Teardown is owned by this agent, not by the websocket server. It first
+SIGTERMs the server's process group so the server can stop its controllers in
+order (device controller first, so BLE disconnects cleanly), escalating to
+SIGKILL after TERM_TIMEOUT_S. The controllers run in their OWN process groups,
+so that alone can leave them orphaned (server killed mid-stop, or crashed).
+The guarantee is a second phase: every process whose environment carries this
+spawn's SPHERO_SPAWN_ID (inherited by every descendant) is found via
+/proc/<pid>/environ and SIGTERMed, then SIGKILLed. Children must therefore
+inherit the environment (never Popen(env={})) to stay reachable.
 """
 
 import os
@@ -26,6 +31,87 @@ from typing import Dict, List, Optional
 
 # Seconds to wait for a graceful SIGTERM before escalating to SIGKILL.
 TERM_TIMEOUT_S = 10
+# Spawn-marker sweep: SIGTERM grace before SIGKILL, and how long to wait for
+# SIGKILLed processes to disappear.
+SWEEP_TERM_TIMEOUT_S = 5.0
+SWEEP_KILL_WAIT_S = 2.0
+_SWEEP_POLL_S = 0.2
+
+ENV_SPAWN_ID = 'SPHERO_SPAWN_ID'
+
+
+def find_spawn_pids(spawn_id: Optional[str] = None) -> List[int]:
+    """PIDs whose exec-time env has SPHERO_SPAWN_ID == spawn_id.
+
+    spawn_id=None matches any non-empty spawn id (startup orphan sweep).
+    Processes we can't read (other users, exited, zombies) are skipped, as is
+    this process itself.
+    """
+    own = os.getpid()
+    prefix = f'{ENV_SPAWN_ID}='.encode()
+    want = (prefix + spawn_id.encode()) if spawn_id else None
+    pids = []
+    for entry in os.listdir('/proc'):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == own:
+            continue
+        try:
+            with open(f'/proc/{pid}/environ', 'rb') as f:
+                env = f.read()
+        except OSError:
+            continue
+        for var in env.split(b'\0'):
+            if want is not None:
+                if var == want:
+                    pids.append(pid)
+                    break
+            elif var.startswith(prefix) and len(var) > len(prefix):
+                pids.append(pid)
+                break
+    return pids
+
+
+def _signal_pids(pids: List[int], sig: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _wait_gone(spawn_id: Optional[str], timeout: float) -> List[int]:
+    """Poll until no marked process remains or timeout; return survivors."""
+    deadline = time.monotonic() + timeout
+    while True:
+        left = find_spawn_pids(spawn_id)
+        if not left or time.monotonic() >= deadline:
+            return left
+        time.sleep(_SWEEP_POLL_S)
+
+
+def kill_spawn(spawn_id: Optional[str],
+               term_timeout: Optional[float] = None) -> List[int]:
+    """SIGTERM every process carrying the spawn marker, SIGKILL survivors.
+
+    Signals individual PIDs (never process groups or pkill patterns), so
+    only processes of that exact spawn can be hit. Returns the PIDs found.
+    """
+    if term_timeout is None:
+        term_timeout = SWEEP_TERM_TIMEOUT_S
+    found = find_spawn_pids(spawn_id)
+    if not found:
+        return []
+    _signal_pids(found, signal.SIGTERM)
+    left = _wait_gone(spawn_id, term_timeout)
+    if left:
+        _signal_pids(left, signal.SIGKILL)
+        left = _wait_gone(spawn_id, SWEEP_KILL_WAIT_S)
+        if left:
+            print(f'spawn {spawn_id}: pids still present after SIGKILL: '
+                  f'{left}', flush=True)
+    return found
 
 
 class SpheroProcessManager:
@@ -94,7 +180,7 @@ class SpheroProcessManager:
             # Identifies this process generation of `name` on /status, so the
             # connect queue ignores messages from an earlier process.
             spawn_id = uuid.uuid4().hex
-            extra_env = {'SPHERO_SPAWN_ID': spawn_id}
+            extra_env = {ENV_SPAWN_ID: spawn_id}
             if self.worker_host:
                 extra_env['SPHERO_WORKER_HOST'] = self.worker_host
             # Always set (1/0) so a value in the agent's own env can't leak
@@ -151,12 +237,15 @@ class SpheroProcessManager:
         }
 
     def teardown(self, name: str) -> Dict:
-        """Stop the Sphero tree for `name` via process-group SIGTERM->SIGKILL."""
+        """Stop `name`'s tree: graceful server stop, then spawn-marker sweep."""
         with self._lock:
             entry = self._spheros.get(name)
             if entry is None:
                 return {'success': False, 'message': f'{name} not running'}
             process = entry['process']
+            spawn_id = entry['spawn_id']
+            # Teardown does its own sweep; keep sweep_dead() off this entry.
+            entry['swept'] = True
 
         try:
             try:
@@ -172,8 +261,27 @@ class SpheroProcessManager:
                     process.kill()
                 process.wait()
         finally:
-            self._reap(name, 'teardown')
+            try:
+                self._sweep(name, spawn_id)
+            finally:
+                self._reap(name, 'teardown')
         return {'success': True, 'message': f'{name} stopped'}
+
+    def sweep_dead(self) -> None:
+        """Reap leftover processes of trees whose server exited on its own.
+
+        The entry is kept (alive: false on /status) so the coordinator's
+        DELETE flow is unchanged; each dead tree is swept once.
+        """
+        with self._lock:
+            dead = [(name, e['spawn_id']) for name, e in self._spheros.items()
+                    if e['process'].poll() is not None and not e.get('swept')]
+        for name, spawn_id in dead:
+            self._sweep(name, spawn_id)
+            with self._lock:
+                entry = self._spheros.get(name)
+                if entry is not None and entry['spawn_id'] == spawn_id:
+                    entry['swept'] = True
 
     def teardown_all(self) -> None:
         """Tear down every running Sphero tree (agent shutdown)."""
@@ -203,6 +311,12 @@ class SpheroProcessManager:
             getattr(self.queue_hooks, method)(*args)
         except Exception as exc:  # noqa: BLE001 - best-effort queue update
             print(f'connect-queue hook {method} failed: {exc!r}', flush=True)
+
+    def _sweep(self, name: str, spawn_id: str) -> None:
+        pids = kill_spawn(spawn_id)
+        if pids:
+            print(f'{name}: swept {len(pids)} leftover process(es) of spawn '
+                  f'{spawn_id}: {pids}', flush=True)
 
     def _is_alive(self, name: str) -> bool:
         entry = self._spheros.get(name)

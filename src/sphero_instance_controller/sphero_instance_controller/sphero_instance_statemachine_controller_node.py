@@ -22,7 +22,6 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 
 from std_msgs.msg import String
-from sphero_instance_controller.msg import SpheroSensor
 
 from sphero_instance_controller.core.sphero import StateMachine
 
@@ -136,15 +135,6 @@ class SpheroInstanceStateMachineController(Node):
             callback_group=self.callback_group
         )
 
-        # Sensor data subscriber (for condition evaluation)
-        self.sensor_sub = self.create_subscription(
-            SpheroSensor,
-            f'{self.topic_prefix}/sensors',
-            self.sensor_callback,
-            10,
-            callback_group=self.callback_group
-        )
-
         # Runtime control subscriber (pause / resume / clear)
         self.control_sub = self.create_subscription(
             String,
@@ -187,7 +177,6 @@ class SpheroInstanceStateMachineController(Node):
         self.get_logger().info('Subscribed Topics:')
         self.get_logger().info(f'  - {self.topic_prefix}/state_machine/config')
         self.get_logger().info(f'  - {self.topic_prefix}/state_machine/control')
-        self.get_logger().info(f'  - {self.topic_prefix}/sensors')
         self.get_logger().info(f'  - Dynamic collision topics (when configured)')
         self.get_logger().info('Publishing Topics:')
         self.get_logger().info(f'  - {self.topic_prefix}/state_machine/status')
@@ -314,40 +303,6 @@ class SpheroInstanceStateMachineController(Node):
                 f'Unknown SM lane "{lane}"; using "{DEFAULT_SM_LANE}"')
             return DEFAULT_SM_LANE
         return lane
-
-    def sensor_callback(self, msg: SpheroSensor):
-        """
-        Handle incoming Sphero sensor data for condition evaluation.
-
-        Each field is fed into the state machine's topic-value store under its
-        own field name (e.g. ``velocity_x``). Exit conditions can reference them
-        as ``{type: topic_value, topic: 'velocity_x', operator: '>', value: 0.5}``.
-        """
-        try:
-            sensor_fields = {
-                'pitch': msg.pitch,
-                'roll': msg.roll,
-                'yaw': msg.yaw,
-                'accel_x': msg.accel_x,
-                'accel_y': msg.accel_y,
-                'accel_z': msg.accel_z,
-                'gyro_x': msg.gyro_x,
-                'gyro_y': msg.gyro_y,
-                'gyro_z': msg.gyro_z,
-                'x': msg.x,
-                'y': msg.y,
-                'velocity_x': msg.velocity_x,
-                'velocity_y': msg.velocity_y,
-                'battery_percentage': msg.battery_percentage,
-            }
-            # Broadcast each sensor field to every lane's SM (values are keyed by
-            # field name; each SM only reads the fields its states reference).
-            for field_name, value in sensor_fields.items():
-                for sm in self.state_machines.values():
-                    sm.update_topic_value(field_name, value)
-
-        except Exception as e:
-            self.get_logger().error(f'Failed to process sensor data: {e}')
 
     def control_callback(self, msg: String):
         """

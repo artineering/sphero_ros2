@@ -216,6 +216,7 @@ class Sphero:
 
             self.api.spin(angle, duration)
             self._current_heading = target_heading
+            self._emit_motion()
 
             return True
 

@@ -134,16 +134,13 @@ def test_hold_defers_setup_while_neighbours_connect(gated):
         assert 'waiting on flock holders (source=flock)' in logs(n)[-1]
 
 
-def test_hold_silences_probe_sensors_and_battery(gated):
+def test_hold_silences_probe_and_battery(gated):
     n = gated.node
     with holder(gated.path):
         n._quiet_gate_enter()
         n._ble_liveness_probe()
-        n.publish_sensors()
         n.publish_heartbeat()
     n.sphero.check_link.assert_not_called()
-    n.state_pub.publish.assert_not_called()
-    n.sensor_pub.publish.assert_not_called()
     n.sphero.update_battery.assert_not_called()
     assert states(n) == ['connected']  # heartbeat /status still goes out
 

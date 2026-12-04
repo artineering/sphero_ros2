@@ -6,10 +6,10 @@ import numpy as np
 from kinect_field_tracking.detection import (
     DetectConfig,
     Intrinsics,
-    SimSource,
     detect_blobs,
     masked_blur,
 )
+from kinect_field_tracking.sources import SimSource
 
 
 def test_sim_detects_expected_blob_count():

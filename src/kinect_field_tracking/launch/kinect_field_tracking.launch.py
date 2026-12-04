@@ -45,13 +45,23 @@ def generate_launch_description():
             'field_yaml_path',
             default_value=os.path.join(default_dir, 'kinect_field.yaml'),
             description='field calibration YAML; persists across rebuilds'),
+        # Hardware driver: the ONLY node touching the Kinect. Streams RGB + depth.
+        Node(
+            package='kinect_field_tracking',
+            executable='kinect_capture_node',
+            name='kinect_capture_node',
+            output='screen',
+            parameters=[config, {
+                'source': source,
+            }],
+        ),
+        # Tracker: subscribes to the capture node's topics; owns no hardware.
         Node(
             package='kinect_field_tracking',
             executable='field_tracker_node',
             name='field_tracker_node',
             output='screen',
             parameters=[config, {
-                'source': source,
                 'heightmap_path': heightmap_path,
                 'field_yaml_path': field_yaml_path,
             }],

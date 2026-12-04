@@ -29,6 +29,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'kinect_capture_node = kinect_field_tracking.kinect_capture_node:main',
             'field_tracker_node = kinect_field_tracking.field_tracker_node:main',
         ],
     },

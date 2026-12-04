@@ -10,6 +10,7 @@ job runs synchronously on a fake clock whose sleep() advances time.
 import types
 from unittest import mock
 
+from multirobot_webserver import deploy_job
 from multirobot_webserver import multirobot_webapp as webapp
 from multirobot_webserver.deploy_job import DeployJob, plan_batches
 from multirobot_webserver.multirobot_webapp import (
@@ -92,6 +93,10 @@ class FakeFleet:
     def job(self, batches, **kw):
         kw.setdefault('stable_sec', 10.0)
         kw.setdefault('batch_timeout', 180.0)
+        # Pinned so the sequencing tests below stay one robot per wave; the
+        # module defaults are covered by test_default_waves_*.
+        kw.setdefault('wave_size', 1)
+        kw.setdefault('release_gap', 1.5)
         return DeployJob('j1', batches, spawn=self.spawn,
                          robot_states=self.states, release=self.release,
                          clock=self.clock, wall=self.clock, sleep=self.sleep,
@@ -191,6 +196,48 @@ def test_wave_size_constant_groups_robots():
     job.run()
     assert [ids for ids, _, _ in fleet.releases] == [
         ['sid-A', 'sid-B'], ['sid-C']]
+
+
+def _one_per_worker_job(loads):
+    """Job with loads[i] robots on worker i, planned one-per-worker per
+    batch (as plan_batches does), using the module default wave size."""
+    fleet = FakeFleet()
+    robots = [[(f'{w}-{k}', w) for k in range(n)]
+              for w, n in zip(W, loads)]
+    batches = [[r[k] for r in robots if k < len(r)]
+               for k in range(max(loads))]
+    return fleet, fleet.job(batches, wave_size=deploy_job.RELEASE_WAVE_SIZE,
+                            release_gap=deploy_job.RELEASE_GAP_SEC)
+
+
+def test_default_timing_constants():
+    assert deploy_job.STABLE_SEC == 5.0
+    assert deploy_job.RELEASE_WAVE_SIZE == 4
+    assert deploy_job.RELEASE_GAP_SEC == 0.5
+
+
+def test_default_waves_never_put_two_robots_of_one_worker_together():
+    # Even, uneven, a heavy worker, and fewer workers than the wave size.
+    for loads in ([4, 4, 4, 4], [4, 4, 4, 3], [5, 3, 4, 4], [6, 1, 2, 3],
+                  [3, 3, 3], [4, 4], [5]):
+        fleet, job = _one_per_worker_job(loads)
+        job.run()
+        waves = [e for e in job.snapshot()['releases'] if e['wave']]
+        assert sum(len(e['robots']) for e in waves) == sum(loads), loads
+        for e in waves:
+            assert len(e['workers']) == len(set(e['workers'])), (loads, e)
+            assert len(e['robots']) <= deploy_job.RELEASE_WAVE_SIZE
+        # One wave per round: as many waves as the busiest worker's robots.
+        assert len(waves) == max(loads), loads
+        assert len(fleet.releases) == max(loads)
+
+
+def test_waves_split_interleaved_order_at_worker_repeat():
+    # Interleaved order for 5/3/4/4 ends ...w1 w3 w4 w1: plain chunks of 4
+    # would pair two w1 robots in the last wave.
+    fleet, job = _one_per_worker_job([5, 3, 4, 4])
+    order = job._interleave(list(job.robots))
+    assert [len(w) for w in job._waves(order)] == [4, 4, 4, 3, 1]
 
 
 def test_release_skips_failed_and_unconnected_robots():
@@ -519,7 +566,8 @@ def test_start_job_plans_skips_offline_and_rejects_concurrent():
 
 def test_add_sphero_remote_with_explicit_worker():
     reg = _registry((True, False, True, True))
-    mgr = types.SimpleNamespace(worker_registry=reg)
+    mgr = types.SimpleNamespace(worker_registry=reg,
+                                cancel_battery_sweep=lambda: None)
     res = SpheroInstanceManager._add_sphero_remote(mgr, 'A', 'rpi4-node02')
     assert not res['success'] and 'rpi4-node02 unavailable' in res['message']
     res = SpheroInstanceManager._add_sphero_remote(mgr, 'A', 'nope')
@@ -688,7 +736,8 @@ def test_job_spawns_with_fleet_hold_immediate_add_does_not():
     mgr._add_sphero_remote.assert_called_once_with('B')
     # And _add_sphero_remote forwards the flag to the agent spawn.
     mgr = types.SimpleNamespace(worker_registry=reg, next_port=5001,
-                                external_localization_enabled=True)
+                                external_localization_enabled=True,
+                                cancel_battery_sweep=lambda: None)
     mgr._agent_spawn = mock.Mock(side_effect=RuntimeError('stop'))
     SpheroInstanceManager._add_sphero_remote(mgr, 'A')
     assert mgr._agent_spawn.call_args.kwargs['fleet_hold'] is False

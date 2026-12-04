@@ -22,15 +22,18 @@ UNCALIBRATED -> CALIBRATED -> REGISTERING -> TRACKING):
    position with sphero/<name>/sensors telemetry (velocity/orientation/accel/
    gyro -- never telemetry position, which would be circular).
 
-USB 2.0: depth and RGB cannot stream concurrently; every camera operation runs
-under a pause that stops the tracking depth grab, and serializes depth XOR video
-via source.stop().
+Frames come from the separate kinect_capture_node over ROS topics
+(<capture>/depth/image_raw as 16UC1 mm, <capture>/rgb/image_raw as rgb8); this
+node holds only the latest depth + RGB in a small lock-guarded cache and never
+touches hardware. Because the capture node streams depth and RGB concurrently,
+the old depth-XOR-video stop()/pause serialization is gone.
 """
 
 import json
 import os
 import threading
 import time
+from collections import deque
 
 import numpy as np
 import rclpy
@@ -48,6 +51,7 @@ from rclpy.qos import (
     QoSProfile,
     QoSDurabilityPolicy,
     QoSHistoryPolicy,
+    qos_profile_sensor_data,
 )
 from std_msgs.msg import String, Bool
 from std_srvs.srv import Trigger
@@ -64,8 +68,6 @@ import cv2
 from .detection import (
     DetectConfig,
     Intrinsics,
-    FreenectSource,
-    SimSource,
     detect_blobs,
     masked_blur,
     capture_heightmap,
@@ -278,12 +280,13 @@ class FieldTrackerNode(Node):
         self._declare_params()
         gp = self.get_parameter
 
-        self._source_kind = gp('source').value
         self._rate_hz = float(gp('publish_rate_hz').value)
         self._dt = 1.0 / self._rate_hz
         self._marker_republish_hz = float(gp('marker_republish_hz').value)
-        self._preview_enabled = bool(gp('preview_enabled').value)
-        self._preview_rate_hz = float(gp('preview_rate_hz').value)
+        self._frame_wait_sec = float(gp('frame_wait_sec').value)
+        self._detect_avg_frames = int(gp('detect_avg_frames').value)
+        self._depth_topic = gp('depth_topic').value
+        self._rgb_topic = gp('rgb_topic').value
         self._heartbeat_fresh_sec = float(gp('heartbeat_fresh_sec').value)
         self._sphere_radius_mm = float(gp('sphere_radius_mm').value)
         self._gate_cm = float(gp('gate_cm').value)
@@ -354,14 +357,18 @@ class FieldTrackerNode(Node):
 
         # --- runtime state ---
         self._state = UNCALIBRATED
-        self._paused = False
-        # Serializes ALL camera access between the low-rate preview timer and the
-        # (long, blocking) camera services so depth and video never grab at once
-        # on the USB 2.0 bus. _video_streaming tracks whether the live stream is
-        # currently video, so the preview re-issues source.stop() once when it
-        # resumes after a depth operation (clean depth->video switch).
-        self._cam_lock = threading.Lock()
-        self._video_streaming = False
+        # Latest depth/RGB from the capture node's topics. Each is (frame, stamp)
+        # where stamp is the ACQUISITION wall-time from the Image header, used to
+        # detect fresh frames (dedupe) in the multi-frame calibration/registration
+        # captures. Depth is float32 HxW (mm); RGB is uint8 HxWx3 (rgb).
+        self._depth_lock = threading.Lock()
+        self._rgb_lock = threading.Lock()
+        self._latest_depth = (None, 0.0)
+        self._latest_rgb = (None, 0.0)
+        # Rolling buffer of the last N depth frames for per-pixel valid-mean
+        # averaging in the tracking tick (denoise + less blob-count flicker).
+        # The single-frame paths (calibration/registration) still use _latest_*.
+        self._depth_buf = deque(maxlen=max(1, self._detect_avg_frames))
         self._calib = None              # CalibrationResult
         self._T_fc = None               # 4x4 field<-cam
         self._plane_n = None
@@ -380,9 +387,6 @@ class FieldTrackerNode(Node):
         self._sensor_subs = {}
         self._compass_done_subs = {}
         self._compass_done = {}         # name -> bool
-
-        # --- source ---
-        self._source = self._build_source()
 
         # --- callback groups ---
         self._timer_group = MutuallyExclusiveCallbackGroup()
@@ -415,13 +419,13 @@ class FieldTrackerNode(Node):
         self.create_service(Register, '~/register', self._on_register,
                             callback_group=self._service_group)
 
-        # --- RGB preview (Foxglove arena-setup view; idle states only) ---
-        self._preview_pub = self.create_publisher(Image, '~/rgb_preview', 10)
-        self._preview_group = MutuallyExclusiveCallbackGroup()
-        if self._preview_enabled and self._preview_rate_hz > 0:
-            self._preview_timer = self.create_timer(
-                1.0 / self._preview_rate_hz, self._preview_tick,
-                callback_group=self._preview_group)
+        # --- camera streams from the capture node (sensor-data QoS) ---
+        self.create_subscription(
+            Image, self._depth_topic, self._on_depth, qos_profile_sensor_data,
+            callback_group=self._sub_group)
+        self.create_subscription(
+            Image, self._rgb_topic, self._on_rgb, qos_profile_sensor_data,
+            callback_group=self._sub_group)
 
         # --- field-corners marker republish (persistent-marker pattern) ---
         # The one-shot latched publish on calibrate does not reach volatile/late
@@ -443,20 +447,22 @@ class FieldTrackerNode(Node):
         self._startup_load()
 
         self.get_logger().info(
-            f"field_tracker_node up: source={self._source_kind} "
-            f"rate={self._rate_hz:.1f}Hz state={self._state}")
+            f"field_tracker_node up: rate={self._rate_hz:.1f}Hz "
+            f"depth={self._depth_topic} rgb={self._rgb_topic} state={self._state}")
 
     # ------------------------------------------------------------------ params
     def _declare_params(self):
-        self.declare_parameter('source', 'sim')
         self.declare_parameter('auto_calibrate', False)
         self.declare_parameter('auto_baseline', False)
         self.declare_parameter('field_yaml_path', '')
         self.declare_parameter('heightmap_path', '')
         self.declare_parameter('publish_rate_hz', 10.0)
         self.declare_parameter('marker_republish_hz', 1.0)
-        self.declare_parameter('preview_enabled', True)
-        self.declare_parameter('preview_rate_hz', 5.0)
+        # camera streams from the capture node
+        self.declare_parameter('depth_topic', '/kinect_capture_node/depth/image_raw')
+        self.declare_parameter('rgb_topic', '/kinect_capture_node/rgb/image_raw')
+        self.declare_parameter('frame_wait_sec', 2.0)   # max wait for a fresh frame
+        self.declare_parameter('detect_avg_frames', 5)  # N-frame depth avg in the tick
         self.declare_parameter('heartbeat_fresh_sec', 15.0)
         self.declare_parameter('sensor_fresh_sec', 1.0)
         # intrinsics
@@ -487,6 +493,14 @@ class FieldTrackerNode(Node):
         self.declare_parameter('border_margin_px', 6)     # disconnect frame-edge clutter
         self.declare_parameter('min_quad_area_frac', 0.05)
         self.declare_parameter('approx_eps_frac', 0.02)
+        # Manual field corners (RGB px), flat [u0,v0,...,u3,v3] TL,TR,BR,BL.
+        # Empty -> auto-detect via detect_field_rectangle; length 8 -> use these
+        # and skip auto-detection (robust when the auto-detector fails on-scene).
+        # dynamic_typing: an empty-list default infers BYTE_ARRAY, but a YAML
+        # [ints] override is INTEGER_ARRAY -- dynamic typing accepts both.
+        self.declare_parameter(
+            'manual_corners_px', [],
+            ParameterDescriptor(dynamic_typing=True))
         # registration
         self.declare_parameter('probe_red', 0)
         self.declare_parameter('probe_green', 255)
@@ -515,29 +529,103 @@ class FieldTrackerNode(Node):
         self.declare_parameter('q_angle', 1.0)
         self.declare_parameter('q_acc', 100.0)
         self.declare_parameter('q_gyro', 25.0)
-        # sim
-        self.declare_parameter('sim_spheres', 4)
-        self.declare_parameter('seed', 0)
 
-    # ------------------------------------------------------------------ source
-    def _build_source(self):
-        kind = self._source_kind
-        if kind == 'kinect':
-            try:
-                return FreenectSource()
-            except SystemExit as e:
-                self._fatal(f"source=kinect but the Kinect is unavailable: {e}")
-        if kind == 'sim':
-            n = int(self.get_parameter('sim_spheres').value)
-            seed = int(self.get_parameter('seed').value)
-            return SimSource(self._intr, self._dcfg, n, seed, probe_rgb=self._probe_rgb)
-        self._fatal(f"unknown source '{kind}' (expected 'kinect' or 'sim').")
+    # ------------------------------------------------------- camera frame cache
+    def _on_depth(self, msg: Image):
+        """Cache the latest depth frame (16UC1 mm -> float32 HxW) + acq stamp."""
+        if msg.encoding not in ('16UC1', 'mono16'):
+            self.get_logger().warning(
+                f"unexpected depth encoding '{msg.encoding}' (want 16UC1)")
+            return
+        arr = np.frombuffer(msg.data, dtype='<u2').reshape(
+            msg.height, msg.width).astype(np.float32)
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        with self._depth_lock:
+            self._latest_depth = (arr, stamp)
+            self._depth_buf.append(arr)
 
-    def _fatal(self, msg):
-        self.get_logger().fatal(msg)
-        if rclpy.ok():
-            rclpy.shutdown()
-        raise SystemExit(msg)
+    def _on_rgb(self, msg: Image):
+        """Cache the latest RGB frame (rgb8 -> uint8 HxWx3) + acq stamp."""
+        if msg.encoding != 'rgb8':
+            self.get_logger().warning(
+                f"unexpected rgb encoding '{msg.encoding}' (want rgb8)")
+            return
+        arr = np.frombuffer(msg.data, dtype=np.uint8).reshape(
+            msg.height, msg.width, 3)
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        with self._rgb_lock:
+            self._latest_rgb = (arr, stamp)
+
+    def _get_depth(self):
+        with self._depth_lock:
+            d, _ = self._latest_depth
+        return d
+
+    def _averaged_depth(self):
+        """Per-pixel valid-mean of the last N depth frames for the tracking tick.
+
+        N<=1 or a not-yet-full buffer -> the single latest frame (today's
+        behavior). capture_heightmap averages over VALID (>0) returns only, so
+        flickering dropout pixels are filled from their valid samples while
+        pixels invalid in ALL N frames stay 0 (persistent glossy-Sphero holes are
+        preserved for detect_blobs).
+        """
+        n = self._detect_avg_frames
+        if n <= 1:
+            return self._get_depth()
+        # Grab buffer + latest under ONE lock (calling _get_depth here would
+        # re-acquire the non-reentrant lock -> deadlock).
+        with self._depth_lock:
+            frames = list(self._depth_buf)
+            latest, _ = self._latest_depth
+        if len(frames) < n:
+            return latest   # single latest until the buffer fills
+        return capture_heightmap(frames)
+
+    def _wait_fresh_depth(self, prev_stamp, timeout):
+        """Return (depth, stamp) once a frame newer than prev_stamp arrives.
+
+        Returns (None, prev_stamp) on timeout (capture node down or stalled).
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._depth_lock:
+                d, ts = self._latest_depth
+            if d is not None and ts != prev_stamp:
+                return d, ts
+            time.sleep(0.005)
+        return None, prev_stamp
+
+    def _wait_fresh_rgb(self, prev_stamp, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._rgb_lock:
+                r, ts = self._latest_rgb
+            if r is not None and ts != prev_stamp:
+                return r, ts
+            time.sleep(0.005)
+        return None, prev_stamp
+
+    def _collect_depth_frames(self, n):
+        """Gather up to n DISTINCT depth frames from the stream (dedupe by stamp)."""
+        out, prev = [], 0.0
+        while len(out) < n:
+            d, ts = self._wait_fresh_depth(prev, self._frame_wait_sec)
+            if d is None:
+                break
+            out.append(d)
+            prev = ts
+        return out
+
+    def _collect_rgb_frames(self, n):
+        out, prev = [], 0.0
+        while len(out) < n:
+            r, ts = self._wait_fresh_rgb(prev, self._frame_wait_sec)
+            if r is None:
+                break
+            out.append(r)
+            prev = ts
+        return out
 
     def _startup_load(self):
         if os.path.exists(self._heightmap_path):
@@ -622,42 +710,48 @@ class FieldTrackerNode(Node):
         self._publish_corners_marker()
 
     def _on_calibrate(self, request, response):
-        self._paused = True
-        self._cam_lock.acquire()
-        try:
-            ok, msg = self._run_calibration()
-            response.success = ok
-            response.message = msg
-        finally:
-            self._video_streaming = False
-            self._cam_lock.release()
-            self._paused = False
+        ok, msg = self._run_calibration()
+        response.success = ok
+        response.message = msg
         return response
 
     def _run_calibration(self):
         """Detect rectangle + fit plane -> field frame; persist + broadcast TF."""
         try:
-            # serialize: depth average, then RGB median (depth XOR video)
-            self._source.stop()
-            depth = average_depth(self._source, self._calib_depth_frames)
-            self._source.stop()
+            depth_frames = self._collect_depth_frames(self._calib_depth_frames)
+            if not depth_frames:
+                return False, "no depth frames from capture node (is it running?)"
+            depth = average_depth(depth_frames)
             rgb = self._grab_rgb_median(self._calib_rgb_frames)
+            if rgb is None:
+                return False, "no RGB frames from capture node (is it running?)"
         except Exception as e:  # noqa: BLE001
             return False, f"capture failed: {e}"
 
-        corners_px, diag = detect_field_rectangle(
-            rgb, approx_eps_frac=self._approx_eps_frac,
-            canny_sigma=self._canny_sigma, close_iters=self._morph_close_iters,
-            border_margin=self._border_margin_px,
-            min_area_frac=self._min_quad_area_frac)
-        # Always dump debug PNGs (success OR failure) for diagnosis.
-        self._dump_calib_debug(rgb, diag)
-        if corners_px is None:
+        manual = list(self.get_parameter('manual_corners_px').value or [])
+        if len(manual) not in (0, 8):
             return False, (
-                f"no field rectangle detected: {diag['num_contours']} contours, "
-                f"largest-hull approx had {diag['hull_verts']} vertices "
-                f"(need 4 convex), best quad area={diag['largest_quad_area']:.0f}px2; "
-                f"debug PNGs in {os.path.dirname(self._field_yaml) or '.'}")
+                "manual_corners_px must be empty or 8 numbers "
+                f"[u0,v0,u1,v1,u2,v2,u3,v3]; got {len(manual)}")
+        if len(manual) == 8:
+            # Fixed-arena manual corners: skip the RGB auto-detector entirely.
+            corners_px = np.array(manual, dtype=float).reshape(4, 2)
+            self.get_logger().info(
+                f"using manual field corners (RGB px): {corners_px.tolist()}")
+        else:
+            corners_px, diag = detect_field_rectangle(
+                rgb, approx_eps_frac=self._approx_eps_frac,
+                canny_sigma=self._canny_sigma, close_iters=self._morph_close_iters,
+                border_margin=self._border_margin_px,
+                min_area_frac=self._min_quad_area_frac)
+            # Always dump debug PNGs (success OR failure) for diagnosis.
+            self._dump_calib_debug(rgb, diag)
+            if corners_px is None:
+                return False, (
+                    f"no field rectangle detected: {diag['num_contours']} contours, "
+                    f"largest-hull approx had {diag['hull_verts']} vertices "
+                    f"(need 4 convex), best quad area={diag['largest_quad_area']:.0f}px2; "
+                    f"debug PNGs in {os.path.dirname(self._field_yaml) or '.'}")
 
         pts = self._depth_to_camera_points(depth)
         if len(pts) < 100:
@@ -724,10 +818,9 @@ class FieldTrackerNode(Node):
         return np.column_stack([X, Y, z]).astype(float)
 
     def _grab_rgb_median(self, n_frames):
-        frames = []
-        for _ in range(max(1, n_frames)):
-            frames.append(self._source.get_video())
-            time.sleep(0.03)
+        frames = self._collect_rgb_frames(max(1, n_frames))
+        if not frames:
+            return None
         return np.median(np.stack(frames), axis=0).astype(np.uint8)
 
     def _dump_calib_debug(self, rgb, diag):
@@ -755,22 +848,17 @@ class FieldTrackerNode(Node):
 
     # ----------------------------------------------------------- baseline svc
     def _on_capture_baseline(self, request, response):
-        self._paused = True
-        self._cam_lock.acquire()
-        try:
-            ok, msg = self._capture_baseline_impl()
-            response.success = ok
-            response.message = msg
-        finally:
-            self._video_streaming = False
-            self._cam_lock.release()
-            self._paused = False
+        ok, msg = self._capture_baseline_impl()
+        response.success = ok
+        response.message = msg
         return response
 
     def _capture_baseline_impl(self):
         try:
-            self._source.stop()
-            hm = capture_heightmap(self._source, self._calib_depth_frames)
+            frames = self._collect_depth_frames(self._calib_depth_frames)
+            if not frames:
+                return False, "no depth frames from capture node (is it running?)"
+            hm = capture_heightmap(frames)
             save_heightmap(self._heightmap_path, hm)
             self._heightmap = hm
             self._heightmap_smooth = None  # invalidate cache
@@ -842,8 +930,6 @@ class FieldTrackerNode(Node):
             return response
         prev_state = self._state
         self._state = REGISTERING
-        self._paused = True
-        self._cam_lock.acquire()
         try:
             self._run_registration(request, response)
         except Exception as e:  # noqa: BLE001
@@ -851,9 +937,6 @@ class FieldTrackerNode(Node):
             response.message = f"registration error: {e}"
             self.get_logger().error(response.message)
         finally:
-            self._video_streaming = False
-            self._cam_lock.release()
-            self._paused = False
             # always end in TRACKING so locked trackers publish
             self._state = TRACKING if (self._trackers or prev_state == TRACKING) else CALIBRATED
         return response
@@ -947,14 +1030,11 @@ class FieldTrackerNode(Node):
         RGB blob with the depth blob's centre PROJECTED into RGB (via the RGB
         intrinsics), within overlap_tol_px -- not pixel-exact patches.
         """
-        # 1. confirm dark, detect blobs in depth
+        # 1. confirm dark, detect blobs in depth (one fresh frame from the stream)
         self._reset_leds(name)
-        try:
-            self._source.stop()
-            depth = self._source.get_depth()
-            depth = self._source.get_depth()
-        except Exception as e:  # noqa: BLE001
-            self.get_logger().warning(f"{name}: depth grab failed: {e}")
+        depth, _ = self._wait_fresh_depth(0.0, self._frame_wait_sec)
+        if depth is None:
+            self.get_logger().warning(f"{name}: no depth frame (capture node up?)")
             return False
         baseline, baseline_smooth = self._seg_baseline(depth)
         meas, _ = detect_blobs(depth, baseline, self._intr, self._dcfg,
@@ -967,12 +1047,7 @@ class FieldTrackerNode(Node):
         projected = [self._project_depth_blob_to_rgb(m) for m in meas]
 
         # 2. pre (dark) RGB, 3. light, 4. poll until a green blob overlaps a depth blob
-        try:
-            self._source.stop()
-            pre_rgb = self._grab_rgb()
-        except Exception as e:  # noqa: BLE001
-            self.get_logger().warning(f"{name}: pre RGB grab failed: {e}")
-            pre_rgb = None
+        pre_rgb = self._grab_rgb()
         self._light_probe(name)
         result, post_rgb, lit_blobs = self._wait_until_lit_overlap(name, projected, pre_rgb)
         ok = result['matched']
@@ -1003,9 +1078,9 @@ class FieldTrackerNode(Node):
         return (pu + self._rgb_du, pv + self._rgb_dv)
 
     def _grab_rgb(self):
-        if not hasattr(self._source, 'get_video'):
-            return None
-        return self._source.get_video()
+        with self._rgb_lock:
+            r, _ = self._latest_rgb
+        return r
 
     def _detect_lit(self, post_rgb, pre_rgb):
         """Newly-bright blobs vs the dark pre-frame (robust to LED blow-out)."""
@@ -1143,13 +1218,11 @@ class FieldTrackerNode(Node):
 
     # ------------------------------------------------------------------ timer
     def _tick(self):
-        if self._paused or self._state != TRACKING or not self._trackers:
+        if self._state != TRACKING or not self._trackers:
             return
-        try:
-            depth = self._source.get_depth()
-        except Exception as e:  # noqa: BLE001
-            self.get_logger().warning(f"depth grab failed in tick: {e}")
-            return
+        depth = self._averaged_depth()
+        if depth is None:
+            return  # no frame yet from the capture node
         baseline, baseline_smooth = self._seg_baseline(depth)
         meas, _ = detect_blobs(depth, baseline, self._intr, self._dcfg,
                                baseline_smooth=baseline_smooth)
@@ -1217,53 +1290,8 @@ class FieldTrackerNode(Node):
         pose.pose.orientation.w = 1.0
         self._pose_pub(name).publish(pose)
 
-    # ---------------------------------------------------------- rgb preview
-    def _preview_tick(self):
-        """Publish an RGB frame for Foxglove -- ONLY when the device is idle.
-
-        Streams in UNCALIBRATED/CALIBRATED, never while paused or during
-        REGISTERING/TRACKING (those grab depth; depth XOR video on USB 2.0). The
-        camera lock prevents collision with the camera services; _video_streaming
-        re-issues source.stop() once on resume for a clean depth->video switch.
-        """
-        if not self._preview_enabled:
-            return
-        if self._paused or self._state not in (UNCALIBRATED, CALIBRATED):
-            return
-        if not self._cam_lock.acquire(blocking=False):
-            return
-        frame = None
-        try:
-            if not self._video_streaming:
-                self._source.stop()          # clean switch onto the video stream
-                self._video_streaming = True
-            frame = self._source.get_video()
-        except Exception as e:  # noqa: BLE001 - transient grab error: skip tick
-            self.get_logger().warning(f"preview frame grab failed: {e}")
-        finally:
-            self._cam_lock.release()
-        if frame is not None:
-            self._publish_preview(frame)
-
-    def _publish_preview(self, frame):
-        h, w = frame.shape[:2]
-        msg = Image()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = 'kinect_overhead'
-        msg.height = int(h)
-        msg.width = int(w)
-        msg.encoding = 'rgb8'
-        msg.is_bigendian = 0
-        msg.step = int(w) * 3
-        msg.data = np.ascontiguousarray(frame, dtype=np.uint8).tobytes()
-        self._preview_pub.publish(msg)
-
     def destroy_node(self):
-        try:
-            if getattr(self, '_source', None) is not None:
-                self._source.close()
-        finally:
-            super().destroy_node()
+        super().destroy_node()
 
 
 def main(args=None):

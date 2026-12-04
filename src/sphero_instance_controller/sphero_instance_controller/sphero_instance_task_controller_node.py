@@ -87,8 +87,8 @@ class SpheroInstanceTaskController(Node):
         # Note: Task controller does NOT connect to hardware
         # It only communicates through ROS topics with the device controller
 
-        # State tracking
-        self.current_state = {}
+        # State tracking: position from this robot's localization fix, heading
+        # from the commanded motion the device controller echoes on /motion_cmd.
         self.current_position = {'x': 0.0, 'y': 0.0}
         self.current_heading = 0
 
@@ -109,9 +109,11 @@ class SpheroInstanceTaskController(Node):
             member_positions_callback=self.get_member_positions
         )
 
-        # Create timer for task execution (10 Hz)
+        # Create timer for task execution (10 Hz). Was 0.01 s (100 Hz) despite
+        # this comment: ~8-10% of a Pi4 core per idle robot. Cost of 10 Hz: a
+        # start_at-synchronized task begins up to 100 ms after its instant.
         self.task_timer = self.create_timer(
-            0.01,
+            0.1,
             self.task_execution_loop,
             callback_group=self.callback_group
         )
@@ -132,11 +134,21 @@ class SpheroInstanceTaskController(Node):
             callback_group=self.callback_group
         )
 
-        # State feedback subscriber
-        self.state_sub = self.create_subscription(
+        # Own position: the shared localization contract (overhead tracker).
+        self.position_sub = self.create_subscription(
+            PoseStamped,
+            f'/localization/{self.name_safe}/position',
+            self.position_callback,
+            10,
+            callback_group=self.callback_group
+        )
+
+        # Commanded heading, echoed by the device controller for every motion
+        # command (topic or in-process).
+        self.motion_cmd_sub = self.create_subscription(
             String,
-            f'{self.topic_prefix}/state',
-            self.state_callback,
+            f'{self.topic_prefix}/motion_cmd',
+            self.motion_cmd_callback,
             10,
             callback_group=self.callback_group
         )
@@ -269,7 +281,8 @@ class SpheroInstanceTaskController(Node):
         self.get_logger().info(f'Topic Prefix: {self.topic_prefix}')
         self.get_logger().info('Subscribed Topics:')
         self.get_logger().info(f'  - {self.topic_prefix}/task')
-        self.get_logger().info(f'  - {self.topic_prefix}/state')
+        self.get_logger().info(f'  - /localization/{self.name_safe}/position')
+        self.get_logger().info(f'  - {self.topic_prefix}/motion_cmd')
         self.get_logger().info(f'  - {self.topic_prefix}/reset_aim')
         self.get_logger().info('Publishing Topics:')
         self.get_logger().info(f'  - {self.topic_prefix}/task/status')
@@ -977,20 +990,15 @@ class SpheroInstanceTaskController(Node):
             't': time.time(),
         }
 
-    def state_callback(self, msg: String):
-        """Handle Sphero state updates."""
+    def position_callback(self, msg: PoseStamped):
+        """Track this robot's localization fix."""
+        self.current_position = {'x': msg.pose.position.x, 'y': msg.pose.position.y}
+
+    def motion_cmd_callback(self, msg: String):
+        """Track the commanded heading."""
         try:
-            self.current_state = json.loads(msg.data)
-
-            # Update position
-            if 'position' in self.current_state:
-                self.current_position = self.current_state['position'].copy()
-
-            # Update heading
-            if 'motion' in self.current_state and 'heading' in self.current_state['motion']:
-                self.current_heading = self.current_state['motion']['heading']
-
-        except json.JSONDecodeError:
+            self.current_heading = int(json.loads(msg.data)['heading'])
+        except (ValueError, KeyError, TypeError):
             pass
 
     def reset_aim_callback(self, msg: String):
@@ -1025,16 +1033,11 @@ class SpheroInstanceTaskController(Node):
             if tid not in previous:
                 self.publish_task_status(task)
 
-                # Update position from state before starting.
-                if 'position' in self.current_state:
-                    self.current_position = self.current_state['position'].copy()
-                    self.get_logger().info(
-                        f'Starting task {task.task_id} at position: '
-                        f'x={self.current_position["x"]:.2f}, '
-                        f'y={self.current_position["y"]:.2f}'
-                    )
-                else:
-                    self.get_logger().info(f'Starting task {task.task_id}')
+                self.get_logger().info(
+                    f'Starting task {task.task_id} at position: '
+                    f'x={self.current_position["x"]:.2f}, '
+                    f'y={self.current_position["y"]:.2f}'
+                )
 
     def publish_task_status(self, task: TaskDescriptor):
         """Publish task status update."""

@@ -187,6 +187,7 @@ class OverheadTrackerNode(Node):
         self._nudge_settle = float(gp('nudge_settle_sec').value)
         self._nudge_min_move = float(gp('nudge_min_move_px').value)
         self._nudge_timeout = float(gp('nudge_timeout_sec').value)
+        self._link_sub_timeout = float(gp('link_subscriber_timeout_s').value)
         # (stamp, name, speed) motion_cmd echoes, recorded only while nudge
         # linking is running (None otherwise, so it cannot grow unbounded)
         self._nudge_log = None
@@ -497,6 +498,7 @@ class OverheadTrackerNode(Node):
         d('nudge_min_move_px', 5.0)
         d('nudge_timeout_sec', 8.0)
         d('link_seed_csv', '')
+        d('link_subscriber_timeout_s', 10.0)
         # motion model (ekf.HeadingEKF / ekf.CommandHistory defaults)
         d('q_pos', 100.0)
         d('q_th', 0.3)
@@ -723,10 +725,10 @@ class OverheadTrackerNode(Node):
 
     # ---------------------------------------------------------------- roster
     def _on_fleet(self, msg):
-        now = time.time()
         for r in msg.robots:
             self._fleet_name_safe[r.name] = r.name_safe or name_safe(r.name)
-            self._fleet_last_seen[r.name] = r.last_seen or now
+            # 0.0 = never heard / link down (zeroed on ble_lost): stale, not now
+            self._fleet_last_seen[r.name] = r.last_seen
 
     def _ns(self, name):
         return self._fleet_name_safe.get(name, name_safe(name))
@@ -1143,7 +1145,6 @@ class OverheadTrackerNode(Node):
                             "(expected 'probe' or 'nudge')")
             return resp
 
-        self._set_state(LINKING)
         try:
             skip_compass = bool(getattr(req, 'skip_compass',
                                 self.get_parameter('skip_compass_default').value))
@@ -1185,6 +1186,39 @@ class OverheadTrackerNode(Node):
         for name in targets:
             self._ensure_robot_io(name)
 
+        skipped, skip_msg = [], None
+        if not self._replay:
+            # A fresh publisher drops everything published before it matches its
+            # subscriber (~0.2-0.4 s), and one that never matches drops it all
+            # silently -- the probe then reads `no_lit` as if vision had failed.
+            topics = self._link_topics(skip_compass)
+            missing, waited = self._wait_link_subscribers(targets, topics)
+            if missing:
+                detail = ', '.join(f"{n} ({', '.join(t)})"
+                                   for n, t in missing.items())
+                if len(missing) == len(targets):
+                    msg = (f'registration not started: no subscriber after '
+                           f'{self._link_sub_timeout:.1f} s for {detail} -- '
+                           'redeploy those robots or restart the tracker')
+                    self.get_logger().warning(msg)
+                    # '_targets' empty: nothing was attempted, so a robot
+                    # already registered (and tracked) stays registered in
+                    # ~/link_status; the rest show as failed
+                    return [], list(targets), {'_targets': []}, msg
+                # Link the rest. Skipped robots stay out of '_targets' (not
+                # attempted, so a prior registration survives the merge) and
+                # get no LED writes -- nothing is listening.
+                skipped = sorted(missing)
+                skip_msg = (f'skipped (no subscriber after '
+                            f'{self._link_sub_timeout:.1f} s): {detail} -- '
+                            'redeploy those robots')
+                self.get_logger().warning(skip_msg)
+                targets = [n for n in targets if n not in missing]
+            self.get_logger().info(
+                f'link: {len(targets)} target(s) have subscribers on '
+                f'{sorted(topics)} after {waited:.2f} s')
+
+        self._set_state(LINKING)
         if self._replay and self._seed_csv:
             registered, failed, links = self._seed_link(targets, blobs)
         elif self._link_method == 'nudge':
@@ -1214,6 +1248,7 @@ class OverheadTrackerNode(Node):
             self._tracking_leds(name)
         for name in failed:
             self._set_led(name, 60, 0, 0)          # red = failed
+        failed = list(failed) + skipped
 
         links['_targets'] = targets
         method = 'seed' if (self._replay and self._seed_csv) else self._link_method
@@ -1221,7 +1256,38 @@ class OverheadTrackerNode(Node):
                f'{ {n: links[n] for n in registered} }')
         if failed:
             msg += f' | failed: {failed}'
+        if skip_msg:
+            msg += f' | {skip_msg}'
         return registered, failed, links, msg
+
+    def _link_topics(self, skip_compass):
+        """{topic: per-robot publisher dict} that linking writes to: led on
+        every path (dark/lit probe, final status colours), heading + reset_aim
+        for the probe's aim step, roll for nudges. compass/matrix are unused."""
+        topics = {'led': self._led_pubs}
+        if self._link_method == 'nudge':
+            topics['roll'] = self._roll_pubs
+        elif not skip_compass:
+            topics['heading'] = self._heading_pubs
+            topics['reset_aim'] = self._aim_pubs
+        return topics
+
+    def _wait_link_subscribers(self, targets, topics):
+        """Poll (service thread, like the probe's sleeps) until every target's
+        publisher on every topic has a matched subscriber, or the timeout.
+        Returns ({name: [topics with no subscriber]}, seconds waited)."""
+        t0 = time.time()
+        while True:
+            missing = {}
+            for name in targets:
+                gone = [t for t, pubs in topics.items()
+                        if pubs[name].get_subscription_count() == 0]
+                if gone:
+                    missing[name] = gone
+            waited = time.time() - t0
+            if not missing or waited >= self._link_sub_timeout:
+                return missing, waited
+            time.sleep(0.1)
 
     def _probe_link(self, targets, blobs, skip_compass):
         """Serial LED probe. Returns (registered, failed, links)."""

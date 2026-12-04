@@ -96,4 +96,13 @@ def generate_launch_description():
         arguments=['--ros-args', '--log-level',
                    LaunchConfiguration('log_level')],
     )
-    return LaunchDescription(args + [node])
+    # Central run recorder: idle until a /fleet/policy with record=true, then
+    # bags the tracker + all localization straight to recordings/runs/<run id>/.
+    recorder = Node(
+        package='sphero_instance_controller',
+        executable='sphero_instance_recorder_node.py',
+        name='central_recorder',
+        output='screen',
+        parameters=[{'mode': 'central'}],
+    )
+    return LaunchDescription(args + [node, recorder])

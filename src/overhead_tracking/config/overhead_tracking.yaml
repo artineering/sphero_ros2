@@ -222,6 +222,10 @@ overhead_tracker_node:
     nudge_settle_sec: 1.5               # stop echo -> 'after' frame: BLE latency ~1 s + coast
     nudge_min_move_px: 5.0              # a blob further than this from every old one moved
     nudge_timeout_sec: 8.0              # per robot (replay: x robots, in recording time)
+    # Live only: before ANY LED write / nudge, every target's led (+ heading,
+    # reset_aim when aiming; + roll for nudge) publisher must have matched a
+    # subscriber. A robot not ready by then fails the whole call, nothing sent.
+    link_subscriber_timeout_s: 10.0
     # REPLAY ONLY (source: replay), overrides link_method: a reference
     # track.csv (t,robot,x,y,... field cm); each robot is linked to the
     # detect_spheros blob nearest its first row. For recordings without a

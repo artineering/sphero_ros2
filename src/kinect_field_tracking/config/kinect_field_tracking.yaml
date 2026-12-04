@@ -1,14 +1,47 @@
-field_tracker_node:
+# Two nodes share this file. kinect_capture_node owns the hardware and streams
+# RGB + depth; field_tracker_node subscribes to those topics and runs the
+# calibration / registration / fused-tracking algorithm.
+
+kinect_capture_node:
   ros__parameters:
     source: sim                  # 'kinect' | 'sim'
+    publish_rate_hz: 30.0        # constant RGB + depth publish rate
+    depth_frame_id: kinect_overhead
+    rgb_frame_id: kinect_overhead
+
+    # depth intrinsics -- used ONLY to project synthetic blobs in sim mode.
+    fx: 594.21
+    fy: 591.04
+    cx: 339.31
+    cy: 242.74
+    sphere_radius_mm: 36.5
+
+    # sim only
+    sim_spheres: 4
+    seed: 0
+    probe_red: 0                 # colour of the lit disc rendered in sim RGB
+    probe_green: 255
+    probe_blue: 0
+
+field_tracker_node:
+  ros__parameters:
     auto_calibrate: false        # run ~/calibrate on startup if no YAML exists
     auto_baseline: false         # also capture the heightmap during ~/calibrate
     field_yaml_path: ''          # '' -> share/kinect_field_tracking/config/kinect_field.yaml
     heightmap_path: ''           # '' -> share/kinect_field_tracking/config/kinect_heightmap.npy
-    publish_rate_hz: 10.0
+    publish_rate_hz: 10.0        # tracking / fusion rate (distinct from capture 30 Hz)
     marker_republish_hz: 1.0     # persistent field-corners marker for Foxglove/late subs
-    preview_enabled: true        # RGB preview for Foxglove in idle states only
-    preview_rate_hz: 5.0         # low-rate; never streams during track/register/calibrate
+
+    # camera streams from the capture node
+    depth_topic: /kinect_capture_node/depth/image_raw
+    rgb_topic: /kinect_capture_node/rgb/image_raw
+    frame_wait_sec: 2.0          # max wait for a fresh frame (capture node down => svc fails)
+    # Per-pixel valid-mean over the last N depth frames in the tracking tick, to
+    # denoise + reduce blob-count flicker (depth is 30 fps, so ~166ms latency at
+    # N=5 -- fine for Sphero tracking). 1 disables (single latest frame). Only the
+    # live tick uses this; baseline/calibration keep their own frame counts.
+    detect_avg_frames: 5
+
     heartbeat_fresh_sec: 15.0    # "deployed" = last_seen within this window
     sensor_fresh_sec: 1.0        # telemetry older than this => predict-only
 
@@ -52,6 +85,11 @@ field_tracker_node:
     border_margin_px: 6        # zero a frame-edge margin (drops walls/doors/baseboards)
     min_quad_area_frac: 0.05   # reject tiny spurious quads
     approx_eps_frac: 0.02      # base polygon-approx tolerance (escalated if needed)
+    # Manual field corners in RGB pixels (640x480), flat [u0,v0,...,u3,v3] as
+    # TL, TR, BR, BL. When set (8 values) ~/calibrate uses these and SKIPS the
+    # unreliable RGB auto-detector; [] falls back to auto-detection. These are the
+    # fixed arena's validated corners -- re-measure if the camera is moved.
+    manual_corners_px: [177, 32, 437, 26, 508, 404, 112, 400]
 
     # registration / LED probe (one Sphero lit at a time)
     probe_red: 0               # colour used to LIGHT the matrix (not to detect)
@@ -88,7 +126,3 @@ field_tracker_node:
     q_angle: 1.0
     q_acc: 100.0
     q_gyro: 25.0
-
-    # sim only
-    sim_spheres: 4
-    seed: 0

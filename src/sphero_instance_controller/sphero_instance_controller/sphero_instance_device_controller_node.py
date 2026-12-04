@@ -27,7 +27,6 @@ from std_msgs.msg import String, Bool
 from sensor_msgs.msg import BatteryState
 from geometry_msgs.msg import PoseStamped
 
-from sphero_instance_controller.msg import SpheroSensor
 
 from spherov2 import scanner
 from spherov2.sphero_edu import SpheroEduAPI
@@ -142,9 +141,8 @@ BLE_HOLD_KEEPALIVE = _env_float('SPHERO_BLE_HOLD_KEEPALIVE', 30.0)
 # ['default'] leaves spherov2's own stream (every sensor, 150 ms) untouched; an
 # empty list can't be passed with -p (ROS2 rejects `[]`), hence the names.
 # ['none'] (the default; localization comes from the overhead camera) stops the
-# stream inside the connect lock and never restarts it: /sensors then carries
-# only battery (heartbeat reads), commanded motion and the external position;
-# orientation / accel / gyro / velocity stay 0.
+# stream inside the connect lock and never restarts it. Stream values are not
+# republished on any topic; a running stream only feeds the liveness probe.
 SENSOR_STREAM_KEEP_DEFAULT = 'default'
 SENSOR_STREAM_OFF = 'none'
 SENSOR_STREAM = _env_list('SPHERO_SENSOR_STREAM', [SENSOR_STREAM_OFF])
@@ -407,7 +405,6 @@ class SpheroInstanceDeviceController(Node):
         super().__init__(node_name)
 
         # Declare and get ROS parameters
-        self.declare_parameter('sensor_rate', 10.0)  # Default: 10 Hz
         # Paired with multirobot_webserver's HEARTBEAT_FRESH_SEC, which must stay
         # at least ~3x this. Shortening this without widening that (or vice
         # versa) makes the fleet dashboard unable to hold a robot at 'running'
@@ -417,7 +414,6 @@ class SpheroInstanceDeviceController(Node):
         self.declare_parameter('sensor_stream', SENSOR_STREAM)
         self.declare_parameter('sensor_stream_interval_ms', SENSOR_STREAM_INTERVAL_MS)
 
-        self.sensor_rate = self.get_parameter('sensor_rate').value
         self.heartbeat_rate = self.get_parameter('heartbeat_rate').value
         self.external_location = self.get_parameter('external_localization').value
         self.sensor_stream = list(self.get_parameter('sensor_stream').value)
@@ -441,9 +437,6 @@ class SpheroInstanceDeviceController(Node):
         # Initialize Sphero core class
         self.sphero = Sphero(robot, api, sphero_name, self.external_location)
 
-        
-        # Calculate sensor timer period (1/frequency)
-        self.sensor_period = 1.0 / self.sensor_rate if self.sensor_rate > 0 else 0.1
 
         # Create subscribers for Sphero commands
         self._create_subscribers()
@@ -498,8 +491,6 @@ class SpheroInstanceDeviceController(Node):
                 String, FLEET_RELEASE_TOPIC, self._on_fleet_release, connect_queue_qos())
 
         # Create timers
-        self.sensor_timer = self.create_timer(self.sensor_period, self.publish_sensors)
-
         liveness_period = self._liveness_period()
         self.liveness_timer = self.create_timer(liveness_period, self._ble_liveness_probe)
         if not self._stream_on:
@@ -799,12 +790,6 @@ class SpheroInstanceDeviceController(Node):
 
     def _create_publishers(self):
         """Create all ROS publishers for status and sensor topics."""
-        self.sensor_pub = self.create_publisher(
-            SpheroSensor, f'{self.topic_prefix}/sensors', 10)
-
-        self.state_pub = self.create_publisher(
-            String, f'{self.topic_prefix}/state', 10)
-
         self.battery_pub = self.create_publisher(
             BatteryState, f'{self.topic_prefix}/battery', 10)
 
@@ -846,7 +831,6 @@ class SpheroInstanceDeviceController(Node):
         self.get_logger().info('='*70)
         self.get_logger().info(f'Sphero Name: {self.sphero_name}')
         self.get_logger().info(f'Topic Prefix: {self.topic_prefix}')
-        self.get_logger().info(f'Sensor Rate: {self.sensor_rate} Hz')
         self.get_logger().info(f'Heartbeat: Every {self.heartbeat_rate} seconds')
         self.get_logger().info('Subscribed Topics:')
         self.get_logger().info(f'  - {self.topic_prefix}/led')
@@ -857,8 +841,6 @@ class SpheroInstanceDeviceController(Node):
         self.get_logger().info(f'  - {self.topic_prefix}/ir')
         self.get_logger().info(f'  - ... and 6 more')
         self.get_logger().info('Publishing Topics:')
-        self.get_logger().info(f'  - {self.topic_prefix}/sensors')
-        self.get_logger().info(f'  - {self.topic_prefix}/state')
         self.get_logger().info(f'  - {self.topic_prefix}/battery')
         self.get_logger().info(f'  - {self.topic_prefix}/status')
         self.get_logger().info('='*70)
@@ -1220,32 +1202,6 @@ class SpheroInstanceDeviceController(Node):
             self.get_logger().error(f'Error in ir callback: {str(e)}')
 
     # ===== Publishing Methods =====
-
-    def publish_sensors(self):
-        """Publish sensor data periodically."""
-        # No /state or /sensors from a dead link: update_sensors swallows read
-        # errors, so these would otherwise be stale cached values.
-        # Nor while the quiet gate holds: the stream is stopped, the cache stale.
-        if (self._quiet_hold or self.ble_link_down
-                or not getattr(self.sphero.robot, 'is_connected', True)):
-            return
-        try:
-            # Update sensors from device
-            self.sphero.update_sensors(streamed=self._stream_on)
-
-            # Publish complete state as JSON
-            state_msg = String()
-            state_msg.data = json.dumps(self.sphero.get_state_dict())
-            self.state_pub.publish(state_msg)
-
-            # Publish sensor data using SpheroSensor message format
-            sensor_msg = self.sphero.get_sensor_msg()
-            if sensor_msg is not None:
-                sensor_msg.timestamp = self.get_clock().now().to_msg()
-                self.sensor_pub.publish(sensor_msg)
-
-        except Exception as e:
-            self.get_logger().error(f'Error publishing sensors: {str(e)}', throttle_duration_sec=5.0)
 
     def publish_heartbeat(self):
         """Publish heartbeat with battery health information."""

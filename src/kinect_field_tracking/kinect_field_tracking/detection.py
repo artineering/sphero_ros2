@@ -4,17 +4,13 @@
 PORTED BY COPY from the deprecated aruco_slam/kinect_tracking.py. No runtime
 dependency on aruco_slam. Contains the validated depth-geometry helpers
 (Intrinsics, back-project/project), the empty-arena foreground detector
-(detect_blobs against a per-pixel heightmap baseline), the heightmap capture
-routine, and the two depth/RGB sources (FreenectSource real Kinect, SimSource
-synthetic).
+(detect_blobs against a per-pixel heightmap baseline), and the per-pixel
+heightmap averaging routine.
 
-USB 2.0 constraint: the Kinect v1 cannot sustain DEPTH and VIDEO isochronous
-streams concurrently (they corrupt with "Invalid magic"). FreenectSource.stop()
-tears down whichever sync stream is live so callers can serialize depth XOR
-video by stopping one before grabbing the other.
+This module is PURE (no hardware, no ROS): acquisition sources live in
+sources.py, which feeds these functions the depth/RGB frames to operate on.
 """
 
-import time
 from dataclasses import dataclass
 
 import cv2
@@ -165,181 +161,29 @@ def detect_blobs(live, baseline, intr, cfg, baseline_smooth=None):
 # --------------------------------------------------------------------------- #
 # Baseline (empty-arena per-pixel heightmap) capture
 # --------------------------------------------------------------------------- #
-def capture_heightmap(source, n_frames):
-    """Average n_frames of (empty-arena) depth into a per-pixel heightmap.
+def capture_heightmap(frames):
+    """Average an iterable of depth frames into a per-pixel heightmap.
 
     Per-pixel mean over valid (>0) returns; pixels that were never valid stay 0
-    (treated as no-baseline by detect_blobs).
+    (treated as no-baseline by detect_blobs). Pure: the caller supplies the
+    frames (e.g. gathered from the depth topic), this only averages them.
     """
     acc = np.zeros((H, W), dtype=np.float64)
     cnt = np.zeros((H, W), dtype=np.float64)
-    for _ in range(n_frames):
-        d = source.get_depth()
+    for d in frames:
+        d = np.asarray(d, dtype=np.float32)
         valid = d > 0
         acc[valid] += d[valid]
         cnt[valid] += 1
-        time.sleep(0.03)
     base = np.zeros((H, W), dtype=np.float32)
     nz = cnt > 0
     base[nz] = (acc[nz] / cnt[nz]).astype(np.float32)
     return base
 
 
-def average_depth(source, n_frames):
+def average_depth(frames):
     """Robust averaged single depth frame (per-pixel mean over valid returns).
 
     Used by field calibration to fit the ground plane on a clean depth image.
     """
-    return capture_heightmap(source, n_frames)
-
-
-# --------------------------------------------------------------------------- #
-# Depth/RGB sources
-# --------------------------------------------------------------------------- #
-class FreenectSource:
-    """Real Kinect v1 via libfreenect's synchronous python API."""
-
-    def __init__(self):
-        try:
-            import freenect  # lazy import so sim mode needs no hardware deps
-        except ImportError as e:
-            raise SystemExit(
-                "freenect python bindings not found. Build OpenKinect/libfreenect "
-                "with -DBUILD_PYTHON3=ON before using source:=kinect."
-            ) from e
-        self._fn = freenect
-        # FREENECT_DEPTH_MM: registered-to-depth-cam millimetres, 0 = invalid.
-        self._fmt = getattr(freenect, "DEPTH_MM", getattr(freenect, "DEPTH_REGISTERED", 0))
-
-    def get_depth(self):
-        depth, _ = self._fn.sync_get_depth(format=self._fmt)
-        return depth.astype(np.float32)
-
-    def get_video(self):
-        """One RGB video frame as a contiguous uint8 HxWx3 (row-major R,G,B)."""
-        video, _ = self._fn.sync_get_video()
-        return np.ascontiguousarray(video, dtype=np.uint8)
-
-    def stop(self):
-        """Tear down whichever sync stream is live WITHOUT destroying the wrapper.
-
-        The Kinect v1 over USB 2.0 cannot sustain depth + RGB concurrently. Stop
-        one stream before grabbing the other; the next sync_get_* re-inits that
-        single stream cleanly.
-        """
-        try:
-            self._fn.sync_stop()
-        except Exception:
-            pass
-
-    def close(self):
-        try:
-            self._fn.sync_stop()
-        except Exception:
-            pass
-
-
-class SimSource:
-    """Synthetic flat arena with N colliding blobs (no hardware).
-
-    Also synthesizes an RGB frame: each blob is rendered as a disc in a fixed
-    "probe" colour controlled by set_lit()/clear_lit(), so registration's
-    lit-blob detection can be exercised without a Kinect.
-    """
-
-    def __init__(self, intr, cfg, n_spheres, seed, plane=2000.0, noise=6.0,
-                 sphere_radius=36.5, probe_rgb=(0, 255, 0)):
-        self.intr = intr
-        self.cfg = cfg
-        self.plane = plane
-        self.noise = noise
-        self.radius = sphere_radius
-        self.probe_rgb = probe_rgb
-        self.rng = np.random.default_rng(seed)
-        self.bx, self.by = 900.0, 650.0
-        self.pos = np.column_stack([
-            self.rng.uniform(-self.bx, self.bx, n_spheres),
-            self.rng.uniform(-self.by, self.by, n_spheres),
-        ])
-        self.vel = self.rng.uniform(-22.0, 22.0, (n_spheres, 2))  # mm/frame
-        self._lit_index = None  # which blob is currently lit (for RGB probe sim)
-
-    # -- registration test hooks ------------------------------------------- #
-    def set_lit(self, index):
-        self._lit_index = int(index)
-
-    def clear_lit(self):
-        self._lit_index = None
-
-    def _resolve_collisions(self):
-        min_d = 2.0 * self.radius
-        n = len(self.pos)
-        for i in range(n):
-            for j in range(i + 1, n):
-                d = self.pos[j] - self.pos[i]
-                dist = float(np.hypot(d[0], d[1]))
-                if dist == 0.0 or dist >= min_d:
-                    continue
-                normal = d / dist
-                overlap = min_d - dist
-                self.pos[i] -= normal * (overlap / 2.0)
-                self.pos[j] += normal * (overlap / 2.0)
-                dv = self.vel[i] - self.vel[j]
-                along = float(np.dot(dv, normal))
-                if along > 0.0:
-                    self.vel[i] -= along * normal
-                    self.vel[j] += along * normal
-
-    def baseline(self):
-        return np.full((H, W), self.plane, dtype=np.float32)
-
-    def step(self):
-        """Advance the sim one frame (positions only) without grabbing depth."""
-        self.pos += self.vel
-        for k in range(2):
-            lim = self.bx if k == 0 else self.by
-            over = np.abs(self.pos[:, k]) > lim
-            self.pos[over, k] = np.clip(self.pos[over, k], -lim, lim)
-            self.vel[over, k] *= -1.0
-        self._resolve_collisions()
-
-    def _z(self):
-        return self.plane - self.cfg.sphere_height_mm
-
-    def get_depth(self):
-        self.step()
-        z = self._z()
-        depth = np.full((H, W), self.plane, dtype=np.float32)
-        rad_px = int(round(self.radius * self.intr.fx / z))
-        for X, Y in self.pos:
-            u, v = project(X, Y, z, self.intr)
-            cv2.circle(depth, (int(round(u)), int(round(v))), rad_px, float(z), -1)
-        depth += self.rng.normal(0.0, self.noise, depth.shape).astype(np.float32)
-        return depth
-
-    def get_video(self):
-        """RGB frame: every blob a DIM disc; the lit blob (set_lit) BLOWN-OUT white.
-
-        Registration detects the lit Sphero by brightness INCREASE vs the dark
-        pre-frame (the real LED saturates the Kinect RGB to white), so the lit
-        disc must be clearly brighter than the unlit/background -- not merely a
-        different colour. Unlit discs stay dim and equal in pre/post (diff ~0).
-        """
-        z = self._z()
-        rad_px = int(round(self.radius * self.intr.fx / z))
-        rgb = np.zeros((H, W, 3), dtype=np.uint8)
-        for i, (X, Y) in enumerate(self.pos):
-            u, v = project(X, Y, z, self.intr)
-            c = (int(round(u)), int(round(v)))
-            if self._lit_index is not None and i == self._lit_index:
-                cv2.circle(rgb, c, rad_px, (255, 255, 255), -1)  # lit: blown-out white
-            else:
-                cv2.circle(rgb, c, rad_px, (60, 60, 60), -1)     # unlit: dim
-        return rgb
-
-    def stop(self):
-        """No-op: the sim has no isochronous streams to tear down."""
-        pass
-
-    def close(self):
-        pass
+    return capture_heightmap(frames)

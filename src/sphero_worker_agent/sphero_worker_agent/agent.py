@@ -12,13 +12,17 @@ instance trees on this worker:
     GET    /status
     GET    /health
     GET    /scan?duration=<s>  - advertising Spheros (takes the per-host BLE lock)
+    POST   /battery        {name} - connect, read battery + charger state, close
+                            (takes the per-host BLE lock; not for spawned robots)
 
 The agent runs the existing
 `ros2 run sphero_instance_controller sphero_instance_websocket_server.py`
 locally (the 3 controllers self-launch unchanged), injects the CycloneDDS env
-into every spawned process, captures per-Sphero logs, and does process-group
-teardown. It binds to a configurable host/port (default the LAN interface, not
-0.0.0.0) and authenticates every request with a shared bearer token.
+into every spawned process, captures per-Sphero logs, and owns teardown:
+every process of a tree is found by its SPHERO_SPAWN_ID env marker and
+killed, including controllers orphaned by a crashed websocket server. It binds
+to a configurable host/port (default the LAN interface, not 0.0.0.0) and
+authenticates every request with a shared bearer token.
 
 Configuration (env vars):
     WORKER_AGENT_TOKEN   - shared bearer token (REQUIRED).
@@ -46,14 +50,16 @@ from functools import wraps
 
 from flask import Flask, jsonify, request
 
-from sphero_worker_agent import ble_scan
-from sphero_worker_agent.manager import SpheroProcessManager
+from sphero_worker_agent import battery_read, ble_scan
+from sphero_worker_agent.manager import SpheroProcessManager, kill_spawn
 
 # DDS env keys injected into every spawned Sphero process (set once per Pi).
 DDS_ENV_KEYS = ('ROS_DOMAIN_ID', 'RMW_IMPLEMENTATION', 'CYCLONEDDS_URI')
 
 DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 8181
+# How often the main loop sweeps leftover processes of trees that died.
+SWEEP_PERIOD_S = 5.0
 
 
 def _collect_dds_env() -> dict:
@@ -62,7 +68,8 @@ def _collect_dds_env() -> dict:
 
 
 def create_app(manager: SpheroProcessManager, token: str,
-               worker_name: str = None, scan_fn=ble_scan.scan) -> Flask:
+               worker_name: str = None, scan_fn=ble_scan.scan,
+               battery_fn=battery_read.read_under_lock) -> Flask:
     """Build the Flask app. Token auth guards every route except nothing."""
     app = Flask(__name__)
     worker = worker_name or socket.gethostname()
@@ -101,6 +108,33 @@ def create_app(manager: SpheroProcessManager, token: str,
                             'error': 'BLE connect in progress'}), 409
         return jsonify({'worker': worker, 'duration_s': duration,
                         'robots': robots})
+
+    @app.route('/battery', methods=['POST'])
+    @require_token
+    def battery():
+        body = request.get_json(silent=True) or {}
+        name = str(body.get('name') or '').strip()
+        if not name:
+            return jsonify({'worker': worker, 'error': 'name is required'}), 400
+        # A robot spawned here is owned by its device controller; never
+        # connect to it from the side.
+        spawned = {s['name'] for s in manager.status().get('spheros', [])}
+        if name in spawned:
+            return jsonify({'worker': worker, 'name': name, 'busy': True,
+                            'error': 'robot is deployed on this worker'}), 409
+        try:
+            result, reading = battery_fn(name)
+        except battery_read.ToyNotFound as exc:
+            return jsonify({'worker': worker, 'name': name,
+                            'error': f'not found: {exc}'}), 404
+        except Exception as exc:  # noqa: BLE001 - report any BLE failure
+            print(f'battery read of {name} failed: {exc!r}')
+            return jsonify({'worker': worker, 'name': name,
+                            'error': str(exc) or exc.__class__.__name__}), 500
+        if result == 'busy':
+            return jsonify({'worker': worker, 'name': name, 'busy': True,
+                            'error': 'BLE connect in progress'}), 409
+        return jsonify({'worker': worker, 'name': name, **reading})
 
     @app.route('/spawn', methods=['POST'])
     @require_token
@@ -190,6 +224,13 @@ def main(argv=None):
     log_dir = os.environ.get('WORKER_AGENT_LOG_DIR',
                              '/tmp/sphero_worker_agent')
 
+    # Leftovers of an earlier agent run (e.g. one started by hand, outside
+    # systemd's cgroup kill): this agent owns nothing yet, so any process
+    # carrying a spawn marker is an orphan.
+    orphans = kill_spawn(None)
+    print(f'startup sweep: {len(orphans)} orphaned Sphero process(es) '
+          f'killed {orphans or ""}', flush=True)
+
     dds_env = _collect_dds_env()
     # Optional launch-cmd override (testing only); falls back to the real
     # `ros2 run sphero_instance_controller ...` invocation when unset.
@@ -238,7 +279,13 @@ def main(argv=None):
     )
     server.start()
     try:
-        stop.wait()
+        # Sweep trees whose websocket server died on its own, so their
+        # controllers (own process groups) can't linger as orphans.
+        while not stop.wait(SWEEP_PERIOD_S):
+            try:
+                manager.sweep_dead()
+            except Exception as exc:  # noqa: BLE001 - never kill the agent
+                print(f'sweep_dead failed: {exc!r}', flush=True)
     finally:
         manager.teardown_all()
         _stop_connect_queue(queue_node, executor)

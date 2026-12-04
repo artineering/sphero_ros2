@@ -29,6 +29,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/SpheroSensor.msg"
   "msg/SpheroSpeed.msg"
   "msg/SpheroSpin.msg"
+  "srv/ConfigureRun.srv"
   DEPENDENCIES builtin_interfaces std_msgs
 )
 
@@ -45,6 +46,7 @@ install(
     ${PROJECT_NAME}/sphero_instance_device_controller_node.py
     ${PROJECT_NAME}/sphero_instance_task_controller_node.py
     ${PROJECT_NAME}/sphero_instance_statemachine_controller_node.py
+    ${PROJECT_NAME}/sphero_instance_recorder_node.py
     ${PROJECT_NAME}/sphero_instance_websocket_server.py
   DESTINATION lib/${PROJECT_NAME}
 )

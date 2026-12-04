@@ -367,6 +367,38 @@ def test_detections_keys_stable(ros, tmp_path):
 
 
 # -------------------------------------------------------------------- linking
+def fake_subscribers(node, not_ready=None):
+    """No device controllers exist in a test, so every /sphero publisher has 0
+    subscribers. Report 1 for each, except the (name, topic) pairs in
+    `not_ready`. Every LED write is recorded in node.led_writes."""
+    not_ready = set(not_ready or ())
+    node.led_writes = []
+    orig = node._ensure_robot_io
+    tables = {'led': '_led_pubs', 'roll': '_roll_pubs',
+              'heading': '_heading_pubs', 'reset_aim': '_aim_pubs'}
+
+    def ensure(name):
+        orig(name)
+        for topic, attr in tables.items():
+            pub = getattr(node, attr).get(name)
+            if pub is None:
+                continue
+            n = 0 if (name, topic) in not_ready else 1
+            pub.get_subscription_count = lambda n=n: n
+            if topic == 'led':
+                pub.publish = lambda m, name=name: node.led_writes.append(name)
+    node._ensure_robot_io = ensure
+
+
+def link_request(node, names, skip_compass=True):
+    for n in names:
+        node._fleet_last_seen[n] = time.time()
+    req = type('R', (), {'callsigns': names, 'skip_compass': skip_compass})()
+    resp = type('S', (), {'success': False, 'registered': [], 'failed': [],
+                          'message': ''})()
+    return node._on_link_spheros(req, resp)
+
+
 def test_link_binds_bijectively(ros, tmp_path):
     pos = [(300.0, 300.0), (600.0, 350.0), (900.0, 400.0)]
     h = Harness(tmp_path, positions=pos)
@@ -383,6 +415,7 @@ def test_link_binds_bijectively(ros, tmp_path):
             idx = order[name]
             return (idx not in used), idx, None
         h.node._probe_one = fake_probe
+        fake_subscribers(h.node)
         for n in names:
             h.node._fleet_last_seen[n] = time.time()
 
@@ -394,6 +427,174 @@ def test_link_binds_bijectively(ros, tmp_path):
         assert h.node._get_state() == TRACKING
         assert len(set(h.node._links.values())) == 3     # a bijection
         assert len(h.node._mgr.tracks) == 3
+    finally:
+        h.close()
+
+
+def test_link_waits_for_late_subscribers_then_proceeds(ros, tmp_path):
+    """A subscriber that matches during the wait: linking goes ahead."""
+    h = Harness(tmp_path, positions=[(300.0, 300.0), (600.0, 350.0)],
+                reset_settle_seconds=0.0)
+    try:
+        h.arena()
+        h.blobs()
+        fake_subscribers(h.node)
+        h.node._probe_one = lambda name, c, u: (True, ['SB-AAAA', 'SB-BBBB']
+                                                .index(name), None)
+        orig = h.node._ensure_robot_io
+        polls = {'n': 0}
+
+        def ensure(name):
+            orig(name)
+            if name == 'SB-BBBB':
+                pub = h.node._led_pubs[name]
+
+                def count():
+                    polls['n'] += 1
+                    return int(polls['n'] > 3)     # ready on the 4th poll
+                pub.get_subscription_count = count
+        h.node._ensure_robot_io = ensure
+        resp = link_request(h.node, ['SB-AAAA', 'SB-BBBB'])
+        assert polls['n'] >= 4
+        assert sorted(resp.registered) == ['SB-AAAA', 'SB-BBBB'], resp.message
+        assert h.node.led_writes                    # probing did write LEDs
+    finally:
+        h.close()
+
+
+def test_link_skips_robots_without_subscribers(ros, tmp_path):
+    """Robots with no subscriber are dropped and reported; the rest link."""
+    h = Harness(tmp_path, positions=[(300.0, 300.0), (600.0, 350.0)],
+                link_subscriber_timeout_s=0.3)
+    try:
+        h.arena()
+        h.blobs()
+        fake_subscribers(h.node, not_ready={('SB-BBBB', 'led'),
+                                            ('SB-BBBB', 'heading'),
+                                            ('SB-CCCC', 'reset_aim')})
+        probed = []
+        h.node._probe_one = lambda name, c, u: probed.append(name) or (
+            True, 0, None)
+        h.node._calibrate_aim = lambda *a: None
+        resp = link_request(h.node, ['SB-AAAA', 'SB-BBBB', 'SB-CCCC'],
+                            skip_compass=False)
+        assert resp.success, resp.message
+        assert list(resp.registered) == ['SB-AAAA']
+        assert sorted(resp.failed) == ['SB-BBBB', 'SB-CCCC']
+        assert 'skipped' in resp.message
+        assert 'SB-BBBB (led, heading)' in resp.message
+        assert 'SB-CCCC (reset_aim)' in resp.message
+        assert probed == ['SB-AAAA']
+        assert set(h.node.led_writes) == {'SB-AAAA'}
+        assert 'SB-BBBB' not in h.node._registered
+        assert sorted(h.node._failed) == ['SB-BBBB', 'SB-CCCC']
+    finally:
+        h.close()
+
+
+def test_link_skip_keeps_prior_registration(ros, tmp_path):
+    """A registered robot whose controller vanished is skipped, not failed."""
+    h = Harness(tmp_path, positions=[(300.0, 300.0), (600.0, 350.0)],
+                link_subscriber_timeout_s=0.2, reset_settle_seconds=0.0)
+    try:
+        h.arena()
+        h.blobs()
+        fake_subscribers(h.node)
+        h.node._probe_one = lambda name, c, u: (
+            True, ['SB-AAAA', 'SB-BBBB'].index(name), None)
+        resp = link_request(h.node, ['SB-BBBB'])
+        assert list(resp.registered) == ['SB-BBBB'], resp.message
+        # BBBB's controller is gone (re-wrap: ensure resets the counts)
+        fake_subscribers(h.node, not_ready={('SB-BBBB', 'led')})
+        resp = link_request(h.node, ['SB-AAAA', 'SB-BBBB'])
+        assert list(resp.registered) == ['SB-AAAA'], resp.message
+        assert list(resp.failed) == ['SB-BBBB']
+        assert sorted(h.node._registered) == ['SB-AAAA', 'SB-BBBB']
+        assert 'SB-BBBB' not in h.node._failed
+    finally:
+        h.close()
+
+
+def test_link_not_started_when_no_target_has_subscribers(ros, tmp_path):
+    h = Harness(tmp_path, positions=[(300.0, 300.0), (600.0, 350.0)],
+                link_subscriber_timeout_s=0.3)
+    try:
+        h.arena()
+        h.blobs()
+        prior = h.node._get_state()
+        fake_subscribers(h.node, not_ready={('SB-AAAA', 'led'),
+                                            ('SB-BBBB', 'led'),
+                                            ('SB-BBBB', 'heading'),
+                                            ('SB-CCCC', 'reset_aim')})
+        probed, states = [], []
+        h.node._probe_one = lambda *a: probed.append(a) or (False, -1, None)
+        orig_set = h.node._set_state
+        h.node._set_state = lambda s: states.append(s) or orig_set(s)
+        t0 = time.time()
+        resp = link_request(h.node, ['SB-AAAA', 'SB-BBBB', 'SB-CCCC'],
+                            skip_compass=False)
+        assert time.time() - t0 >= 0.3
+        assert not resp.success
+        assert list(resp.registered) == []
+        assert sorted(resp.failed) == ['SB-AAAA', 'SB-BBBB', 'SB-CCCC']
+        assert resp.message.startswith('registration not started')
+        assert 'SB-BBBB (led, heading)' in resp.message
+        assert 'SB-CCCC (reset_aim)' in resp.message
+        assert 'SB-AAAA (led)' in resp.message
+        assert h.node.led_writes == [] and probed == []
+        assert LINKING not in states
+        assert h.node._get_state() == prior
+        assert h.node._registered == []
+    finally:
+        h.close()
+
+
+def test_nudge_link_gates_on_roll_not_aim(ros, tmp_path):
+    """nudge never aims: heading/reset_aim are not required, roll is."""
+    h = Harness(tmp_path, positions=[(300.0, 300.0)], link_method='nudge',
+                link_subscriber_timeout_s=0.2)
+    try:
+        h.arena()
+        h.blobs()
+        fake_subscribers(h.node, not_ready={('SB-AAAA', 'heading'),
+                                            ('SB-AAAA', 'roll')})
+        h.node._nudge_link = lambda t, b: ([], list(t), {})
+        resp = link_request(h.node, ['SB-AAAA'], skip_compass=False)
+        assert 'SB-AAAA (roll)' in resp.message
+    finally:
+        h.close()
+
+
+def test_fleet_zero_last_seen_is_not_fresh(ros, tmp_path):
+    """last_seen 0.0 (never heard / ble_lost) must not read as seen now."""
+    from multirobot_msgs.msg import FleetRobot, FleetState
+    from overhead_tracking import identify as ident
+    h = Harness(tmp_path, positions=[(300.0, 300.0)])
+    try:
+        msg = FleetState()
+        msg.robots = [FleetRobot(name='SB-LIVE', last_seen=time.time()),
+                      FleetRobot(name='SB-DEAD', last_seen=0.0)]
+        h.node._on_fleet(msg)
+        assert ident.select_targets([], h.node._fleet_last_seen, time.time(),
+                                    h.node._heartbeat_fresh) == ['SB-LIVE']
+    finally:
+        h.close()
+
+
+def test_replay_skips_the_subscriber_gate(ros, tmp_path):
+    """Replay creates no /sphero publishers, so there is nothing to wait for."""
+    h = Harness(tmp_path, positions=[(300.0, 300.0)],
+                link_subscriber_timeout_s=30.0, reset_settle_seconds=0.0)
+    try:
+        h.arena()
+        h.blobs()
+        h.node._replay = True          # what source=replay sets
+        h.node._probe_one = lambda name, c, u: (True, 0, None)
+        t0 = time.time()
+        resp = link_request(h.node, ['SB-AAAA'])
+        assert time.time() - t0 < 5.0
+        assert 'SB-AAAA' not in h.node._led_pubs
+        assert list(resp.registered) == ['SB-AAAA'], resp.message
     finally:
         h.close()
 
@@ -819,6 +1020,9 @@ class FakeRobots:
         fake = self
 
         class P:
+            def get_subscription_count(self):
+                return 1                   # a connected device controller
+
             def publish(self, msg):
                 d = json.loads(msg.data)
                 fake.log.append((kind, name, d))

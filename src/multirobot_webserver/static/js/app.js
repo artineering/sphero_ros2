@@ -19,6 +19,31 @@ const KNOWN_SPHEROS = [
     'SB-DADB', 'SB-AAAD', 'SB-33E3', 'SB-E12C',
 ];
 
+// Scan picker: a robot off the charger at or above this battery % is listed
+// under AVAILABLE; below it, under NEEDS CHARGING.
+const BATTERY_AVAILABLE_PCT = 40;
+
+// NEARBY section for one scanned robot, from its battery fields (see
+// /api/scan and /api/scan/battery). 'pending' only while the sweep runs; a
+// robot it never read (cancelled, or no sweep) is 'unknown'.
+const scanBatteryGroup = (r, sweepRunning) => {
+    if (r.battery_status === 'pending' || r.battery_status === 'reading') {
+        return sweepRunning ? 'pending' : 'unknown';
+    }
+    if (r.charging === true || r.charger_state === 'charged') return 'charging';
+    if (r.battery_pct == null) return 'unknown';
+    return r.battery_pct < BATTERY_AVAILABLE_PCT ? 'low' : 'ready';
+};
+
+// NEARBY sections in display order (empty ones are not shown).
+const SCAN_SECTIONS = [
+    ['pending', 'READING BATTERY'],
+    ['charging', 'CHARGING'],
+    ['low', 'NEEDS CHARGING'],
+    ['ready', 'AVAILABLE'],
+    ['unknown', 'BATTERY UNKNOWN'],
+];
+
 // Per-type default parameters for the BROADCAST composer. Mirrors the
 // per-instance forms' defaults; types absent here default to {} (operator
 // fills the JSON manually).
@@ -401,16 +426,65 @@ class ControlStation {
     }
 
     renderScan(data) {
-        const grid = $('#scanGrid');
+        this.stopScanBatteryPoll();
+        this.scanData = data;
+        this._scanSig = null;
+        $('#scanGrid').innerHTML = '';   // a fresh scan starts all ticked
+        this.renderScanGrid();
+        this.renderScanNotes();
         const robots = data.robots || [];
-        grid.innerHTML = robots.map((r) => {
-            const rssi = r.rssi == null ? '—' : String(r.rssi);
-            const tip = `${r.name} · ${r.rssi == null ? 'no RSSI' : `${r.rssi} dBm`}`
-                + (r.best_worker ? ` · via ${r.best_worker}` : '');
-            return `<label class="roster__item roster__item--on" title="${safeHtml(tip)}">`
-                + `<input type="checkbox" value="${safeHtml(r.name)}" checked>`
-                + `<span>${safeHtml(r.name)}</span>`
-                + `<span class="roster__meta">${safeHtml(rssi)}</span></label>`;
+        $('#scanToggleBtn').hidden = robots.length === 0;
+        $('#addScannedBtn').hidden = robots.length === 0;
+        $('#scanGroupNote').hidden = true;
+        this.scanDone = true;
+        this.updateScanCount();
+        // A group clicked before any scan had run: apply it now.
+        if (this.pendingGroup) {
+            const g = this.pendingGroup;
+            this.pendingGroup = null;
+            this.applyScanGroup(g);
+        }
+        if (data.battery_sweep && data.battery_sweep.state === 'running') this.scheduleScanBatteryPoll();
+    }
+
+    // Scan chips grouped into battery sections. Ticks survive re-renders;
+    // units new to the grid start ticked.
+    renderScanGrid() {
+        const grid = $('#scanGrid');
+        const robots = this.scanData.robots || [];
+        const sweep = this.scanData.battery_sweep;
+        const running = !!sweep && sweep.state === 'running';
+        const rows = robots.map((r) => {
+            const group = scanBatteryGroup(r, running);
+            let label;
+            if (group === 'pending') label = '…';
+            else if (group === 'unknown') label = '?';
+            else if (r.charger_state === 'charged' && r.charging !== true) label = 'full';
+            else label = `${r.battery_pct == null ? '' : `${r.battery_pct}%`}${r.charging === true ? ' chg' : ''}`.trim();
+            const tip = [r.name, r.rssi == null ? 'no RSSI' : `${r.rssi} dBm`];
+            if (r.best_worker) tip.push(`via ${r.best_worker}`);
+            if (r.battery_pct != null) tip.push(`battery ${r.battery_pct}%`);
+            if (r.battery_voltage != null) tip.push(`${r.battery_voltage} V`);
+            if (r.charger_state) tip.push(r.charger_state.replace('_', ' '));
+            if (r.battery_error) tip.push(`error: ${r.battery_error}`);
+            else if (group === 'unknown') tip.push('battery not read');
+            return { name: r.name, group, label, tip: tip.join(' · ') };
+        });
+        const sig = JSON.stringify(rows);
+        if (sig === this._scanSig) return;
+        this._scanSig = sig;
+        const prev = new Map([...$$('#scanGrid input[type="checkbox"]')].map((cb) => [cb.value, cb.checked]));
+        grid.innerHTML = SCAN_SECTIONS.map(([key, title]) => {
+            const inSec = rows.filter((x) => x.group === key);
+            if (!inSec.length) return '';
+            return `<div class="scan__section">${title} (${inSec.length})</div>`
+                + inSec.map((x) => {
+                    const on = prev.has(x.name) ? prev.get(x.name) : true;
+                    return `<label class="roster__item${on ? ' roster__item--on' : ''}" title="${safeHtml(x.tip)}">`
+                        + `<input type="checkbox" value="${safeHtml(x.name)}"${on ? ' checked' : ''}>`
+                        + `<span>${safeHtml(x.name)}</span>`
+                        + `<span class="roster__meta roster__meta--${key}">${safeHtml(x.label)}</span></label>`;
+                }).join('');
         }).join('');
         grid.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
             cb.addEventListener('change', () => {
@@ -418,13 +492,21 @@ class ControlStation {
                 this.updateScanCount();
             });
         });
+        this.updateScanCount();
+    }
 
-        // One short line; the full per-worker detail lives in its tooltip.
+    // One short line; the full per-worker detail lives in its tooltip.
+    renderScanNotes() {
+        const data = this.scanData;
+        const robots = data.robots || [];
+        const sweep = data.battery_sweep;
         const notes = $('#scanNotes');
         notes.innerHTML = '';
-        const head = robots.length
-            ? `${robots.length} found · RSSI dBm`
+        let head = robots.length
+            ? `${robots.length} found`
             : 'No advertising units found (deployed units are hidden)';
+        if (robots.length && sweep && sweep.state === 'running') head += ` · battery ${sweep.done}/${sweep.total}…`;
+        if (robots.length && sweep && sweep.state === 'cancelled') head += ` · battery read stopped at ${sweep.done}/${sweep.total}`;
         notes.append(head);
         const detail = [head];
         if (data.registry_loaded === false) {
@@ -439,20 +521,48 @@ class ControlStation {
             detail.push(w.busy ? `${w.name} busy (${w.error})` : `${w.name}: ${w.error}`);
         });
         notes.title = detail.join('\n');
-        $('#scanToggleBtn').hidden = robots.length === 0;
-        $('#addScannedBtn').hidden = robots.length === 0;
-        $('#scanGroupNote').hidden = true;
-        this.scanDone = true;
-        this.updateScanCount();
-        // A group clicked before any scan had run: apply it now.
-        if (this.pendingGroup) {
-            const g = this.pendingGroup;
-            this.pendingGroup = null;
-            this.applyScanGroup(g);
+    }
+
+    // --- Battery sweep polling (GET /api/scan/battery, every 2 s) -----------
+    // Started by renderScan while the sweep runs; stops once it is done or
+    // cancelled, on a new scan, or on clearScan.
+    scheduleScanBatteryPoll() {
+        this.scanPollTimer = setTimeout(() => this.pollScanBattery(), 2000);
+    }
+
+    stopScanBatteryPoll() {
+        clearTimeout(this.scanPollTimer);
+        this.scanPollTimer = null;
+    }
+
+    async pollScanBattery() {
+        const data = this.scanData;
+        const sweepId = data && data.battery_sweep && data.battery_sweep.id;
+        let reply = null;
+        try {
+            const r = await fetch('/api/scan/battery');
+            reply = await r.json();
+        } catch (err) { /* treated as a lost sweep below */ }
+        if (this.scanData !== data || !this.scanPollTimer) return;   // rescanned or cleared meanwhile
+        this.scanPollTimer = null;
+        const sweep = reply && reply.success ? reply.battery_sweep : null;
+        if (!sweep || sweep.id !== sweepId) {
+            // Our sweep is gone (server error or superseded): stop showing it as running.
+            data.battery_sweep = { ...data.battery_sweep, state: 'cancelled' };
+        } else {
+            data.battery_sweep = sweep;
+            (data.robots || []).forEach((r) => {
+                if (reply.robots && reply.robots[r.name]) Object.assign(r, reply.robots[r.name]);
+            });
         }
+        this.renderScanGrid();
+        this.renderScanNotes();
+        if (data.battery_sweep.state === 'running') this.scheduleScanBatteryPoll();
     }
 
     clearScan() {
+        this.stopScanBatteryPoll();
+        this.scanData = null;
         $('#scanGrid').innerHTML = '';
         $('#scanNotes').textContent = 'Press SCAN to list advertising units.';
         $('#scanNotes').title = '';
@@ -942,7 +1052,7 @@ class ControlStation {
         // [UPT] is computed client-side from added_at and is updated in place
         // below, so it must not be part of this signature.
         const sig = this.spheros
-            .map((s) => `${s.name}|${s.port}|${s.status}|${s.added_at}|${s.url}|${s.stage || ''}|${s.holding ? 1 : 0}`)
+            .map((s) => `${s.name}|${s.port}|${s.status}|${s.added_at}|${s.url}|${s.stage || ''}|${s.holding ? 1 : 0}|${s.battery}`)
             .join('::');
 
         if (sig === this._lastFleetSig) {
@@ -1019,9 +1129,11 @@ class ControlStation {
         if (s.holding && ['running', 'connecting', 'reconnecting'].includes(state)) {
             subs.push('<span class="unit__badge unit__badge--hold" title="BLE quiet gate: holding traffic while a neighbour connects">BLE quiet</span>');
         }
+        // battery is null until a connected heartbeat reports it (not LOW).
+        const lowBat = s.battery != null && s.battery < BATTERY_AVAILABLE_PCT;
 
         return `
-        <article id="unit-${safe(s.name)}" class="unit" style="animation-delay:${delay}ms">
+        <article id="unit-${safe(s.name)}" class="unit${lowBat ? ' unit--lowbat' : ''}" style="animation-delay:${delay}ms">
             <div class="unit__head">
                 <input type="checkbox" id="sel-${safe(s.name)}" class="unit__select" aria-label="Select ${safe(s.name)}">
                 <span class="unit__name">${safe(s.name)}</span>
@@ -1036,6 +1148,7 @@ class ControlStation {
                 <span class="unit__k">[UPT]</span>     <span class="unit__v unit__upt">${uptime}</span>
                 <span class="unit__k">[URL]</span>     <span class="unit__v">${safe(s.url)}</span>
                 <span class="unit__k">[STATE]</span>   <span class="unit__v">${stateLabel}</span>
+                <span class="unit__k">[BAT]</span>     <span class="unit__v">${s.battery != null ? `${s.battery}%` : '--'}</span>
             </div>
             <div class="unit__actions">
                 <button id="open-${safe(s.name)}" class="action action--accent">

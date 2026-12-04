@@ -24,7 +24,7 @@ crossing_record.py) to recordings/patrol_<time>/, and records a rosbag
   /patrol/annotated/compressed  10 Hz half-res frames: names, LED heading arrows, targets
   /patrol/<ns>/pose             field cm, LED heading as yaw (identity if unknown)
   /patrol/tracks                JSON per update: t, robot, x, y, heading_deg, heading_src
-  /sphero/<ns>/{motion_cmd,roll,led,status,sensors}
+  /sphero/<ns>/{motion_cmd,roll,led,status}
 
 Usage (ROS sourced): python3 scripts/patrol_record.py [--laps 1]
 """
@@ -108,7 +108,7 @@ def main():
          '--topics', '/patrol/camera/compressed', '/patrol/annotated/compressed',
          '/patrol/tracks', *[f'/patrol/{ns[r]}/pose' for r in robots],
          *[f'/sphero/{ns[r]}/{t}' for r in robots
-           for t in ('motion_cmd', 'roll', 'led', 'status', 'sensors')]],
+           for t in ('motion_cmd', 'roll', 'led', 'status')]],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(3.0)                          # bag subscribes before anything moves
 

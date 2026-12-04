@@ -1,0 +1,2169 @@
+diff --git a/src/sphero_instance_controller/sphero_instance_controller/ble_connect_queue.py b/src/sphero_instance_controller/sphero_instance_controller/ble_connect_queue.py
+new file mode 100644
+index 0000000..4ed432a
+--- /dev/null
++++ b/src/sphero_instance_controller/sphero_instance_controller/ble_connect_queue.py
+@@ -0,0 +1,123 @@
++#!/usr/bin/env python3
++# -*- coding: utf-8 -*-
++"""
++Per-host BLE connect queue: shared names and helpers.
++
++The worker agent publishes the robots it has spawned that have not finished
++their initial BLE connect on /worker/<host_token>/connect_queue (std_msgs/String
++JSON, reliable + transient_local, depth 1):
++
++    {"host": "rpi4-node01", "seq": 17, "stamp": 1763335130.2,
++     "pending": [{"name": "SB-1E2D", "spawn_id": "6f1c...",
++                  "since": 1763335120.4, "stage": "spawned"}]}
++
++Device controllers on the same host subscribe to it for the BLE quiet gate.
++
++Fleet hold: a robot spawned with SPHERO_BLE_FLEET_HOLD=1 stays quiet after its
++connect until the webserver names it on /fleet/ble_release (same QoS):
++
++    {"seq": 3, "stamp": 1763335200.5, "spawn_ids": ["6f1c...", ...],
++     "reason": "deploy_complete" | "manual"}
++
++"spawn_ids": ["*"] releases every holding fleet-hold robot that connected
++before (stamp + FLEET_RELEASE_SKEW); see release_matches().
++Both sides build the topic with these helpers so the host token always
++matches; the agent also injects SPHERO_WORKER_HOST into every spawn.
++"""
++
++import json
++import os
++import re
++import socket
++
++ENV_WORKER_HOST = 'SPHERO_WORKER_HOST'
++ENV_SPAWN_ID = 'SPHERO_SPAWN_ID'
++ENV_FLEET_HOLD = 'SPHERO_BLE_FLEET_HOLD'
++FLEET_RELEASE_TOPIC = '/fleet/ble_release'
++RELEASE_ALL = '*'
++# /status connection_state values a controller reports before its node exists.
++PRE_CONNECT_STATES = ('initializing', 'connecting')
++
++
++def resolve_host():
++    """Return this host's name: SPHERO_WORKER_HOST if set, else gethostname()."""
++    return os.environ.get(ENV_WORKER_HOST) or socket.gethostname()
++
++
++def host_token(host):
++    """Turn a host name into a valid ROS name token ('rpi4-node01' -> 'rpi4_node01')."""
++    token = re.sub(r'[^A-Za-z0-9_]', '_', host or '') or 'unknown'
++    if token[0].isdigit():
++        token = 'h_' + token
++    return token
++
++
++def connect_queue_topic(host):
++    """Return the absolute connect-queue topic for host."""
++    return f'/worker/{host_token(host)}/connect_queue'
++
++
++def connect_queue_qos():
++    """Return the QoS shared by the queue publisher and its subscribers."""
++    from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
++                           ReliabilityPolicy)
++    return QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
++                      reliability=ReliabilityPolicy.RELIABLE,
++                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
++
++
++def parse_queue(data):
++    """Parse a connect-queue payload; return the dict, or None if malformed."""
++    try:
++        queue = json.loads(data)
++    except (TypeError, ValueError):
++        return None
++    if not isinstance(queue, dict) or not isinstance(queue.get('pending'), list):
++        return None
++    return queue
++
++
++def others_pending(queue, self_name):
++    """Return the names in queue's pending list other than self_name."""
++    names = []
++    for item in queue.get('pending', []):
++        name = item.get('name') if isinstance(item, dict) else None
++        if name and name != self_name:
++            names.append(name)
++    return names
++
++
++def parse_release(data):
++    """Parse a /fleet/ble_release payload; return the dict, or None if malformed."""
++    try:
++        release = json.loads(data)
++    except (TypeError, ValueError):
++        return None
++    if not isinstance(release, dict) or not isinstance(release.get('spawn_ids'), list):
++        return None
++    return release
++
++
++def release_matches(release, spawn_id, connected_at, skew):
++    """
++    Decide whether a fleet release applies to one held robot.
++
++    Returns (matches, why). Its own spawn_id always matches (a new spawn has
++    a new id, so an old latched release can never name it). A '*' matches only
++    if it was stamped no earlier than `skew` seconds before this robot
++    connected (connected_at, epoch): a '*' latched from an earlier deploy must
++    not release new spawns. Hosts are NTP-synced, so skew only has to absorb
++    milliseconds of clock offset plus publish latency.
++    """
++    ids = release.get('spawn_ids') or []
++    if spawn_id and spawn_id in ids:
++        return True, 'named'
++    if RELEASE_ALL in ids:
++        try:
++            stamp = float(release.get('stamp'))
++        except (TypeError, ValueError):
++            return False, 'release_all_without_stamp'
++        if stamp >= connected_at - skew:
++            return True, 'release_all'
++        return False, f'stale_release_all ({connected_at - stamp:.1f} s before connect)'
++    return False, 'not_named'
+diff --git a/src/sphero_instance_controller/sphero_instance_controller/sphero_instance_device_controller_node.py b/src/sphero_instance_controller/sphero_instance_controller/sphero_instance_device_controller_node.py
+index ac9daaa..b47fc5a 100755
+--- a/src/sphero_instance_controller/sphero_instance_controller/sphero_instance_device_controller_node.py
++++ b/src/sphero_instance_controller/sphero_instance_controller/sphero_instance_device_controller_node.py
+@@ -18,6 +18,7 @@ import random
+ import os
+ import fcntl
+ from contextlib import contextmanager
++from time import time as _epoch  # wall clock for log correlation across hosts
+ 
+ import rclpy
+ from rclpy.node import Node
+@@ -36,6 +37,9 @@ try:
+ except ImportError:
+     ToyDisconnectedError = None
+ 
++from sphero_instance_controller.ble_connect_queue import (
++    ENV_SPAWN_ID, FLEET_RELEASE_TOPIC, connect_queue_qos, connect_queue_topic,
++    others_pending, parse_queue, parse_release, release_matches, resolve_host)
+ from sphero_instance_controller.core.sphero import Sphero
+ from sphero_instance_controller.spherov2_collision_patch import apply_collision_patch
+ 
+@@ -92,18 +96,39 @@ BLE_LIVENESS_FAIL_THRESHOLD = _env_int('SPHERO_BLE_LIVENESS_FAIL_THRESHOLD', 3)
+ # skips its round trip; only a quiet stream falls back to check_link().
+ BLE_STREAM_FRESH_SEC = _env_float('SPHERO_BLE_STREAM_FRESH_SEC', 1.5)
+ 
+-# Per-host BLE quiet gate. Every controller holds a shared flock on the
+-# pending-connect file from the start of main() until its initial connect
+-# finishes or fails (pending_connect_marker). A freshly (re)connected robot
+-# stays BLE-quiet (stream stopped, no LEDs / battery reads / liveness round
+-# trips) until no other controller on this host is still connecting: the file
+-# must read free for QUIET_SETTLE seconds, or QUIET_MAX_HOLD has passed.
++# Per-host BLE quiet gate. A freshly (re)connected robot stays BLE-quiet
++# (stream stopped, no LEDs / battery reads / liveness round trips) until no
++# other robot on this host is still connecting: "pending" must read empty for
++# QUIET_SETTLE seconds, or QUIET_MAX_HOLD has passed.
++# "Pending" comes from the worker agent's /worker/<host>/connect_queue (robots
++# are added at spawn, before their slow NFS startup). Until that topic is heard
++# (QUEUE_WAIT after gate entry), or once it goes stale (QUEUE_STALE), the
++# per-host flock fallback is used: every controller holds a shared flock on the
++# pending-connect file from the start of main() until its initial connect ends
++# (pending_connect_marker). SPHERO_BLE_GATE_SOURCE: auto | queue | flock.
+ # SPHERO_BLE_QUIET_GATE=0 restores the old start-immediately behaviour.
+ DEFAULT_BLE_PENDING_LOCK = '/tmp/sphero_ble_pending.lock'
+ BLE_QUIET_GATE = _env_int('SPHERO_BLE_QUIET_GATE', 1) != 0
+-BLE_QUIET_MAX_HOLD = _env_float('SPHERO_BLE_QUIET_MAX_HOLD', 60.0)
+-BLE_QUIET_SETTLE = _env_float('SPHERO_BLE_QUIET_SETTLE', 3.0)
++BLE_QUIET_MAX_HOLD = _env_float('SPHERO_BLE_QUIET_MAX_HOLD', 120.0)
++BLE_QUIET_SETTLE = _env_float('SPHERO_BLE_QUIET_SETTLE', 1.0)
+ BLE_QUIET_POLL = 0.5  # seconds between pending-connect checks while holding
++BLE_GATE_SOURCE = os.environ.get('SPHERO_BLE_GATE_SOURCE', 'auto').strip().lower()
++BLE_QUEUE_WAIT = _env_float('SPHERO_BLE_QUEUE_WAIT', 5.0)
++BLE_QUEUE_STALE = _env_float('SPHERO_BLE_QUEUE_STALE', 15.0)
++# Report 'initializing' / 'connecting' on /status before the node exists.
++BLE_PRECONNECT_STATUS = _env_int('SPHERO_BLE_PRECONNECT_STATUS', 1) != 0
++BLE_PRECONNECT_REPEAT = 1.0  # seconds between pre-connect /status repeats
++# Fleet hold (SPHERO_BLE_FLEET_HOLD=1, set per spawn by the worker agent when
++# the webserver deploys a roster): after its initial connect the robot always
++# holds, whatever the per-host queue says, until /fleet/ble_release names its
++# spawn_id (or '*' stamped no earlier than FLEET_RELEASE_SKEW before this robot
++# connected), or FLEET_HOLD_MAX passes. Then the per-host gate applies as usual.
++BLE_FLEET_HOLD = _env_int('SPHERO_BLE_FLEET_HOLD', 0) != 0
++BLE_FLEET_HOLD_MAX = _env_float('SPHERO_BLE_FLEET_HOLD_MAX', 900.0)
++BLE_FLEET_RELEASE_SKEW = _env_float('SPHERO_BLE_FLEET_RELEASE_SKEW', 2.0)
++# While holding, one cheap round trip (battery voltage read) this often keeps
++# the robot from treating the silent link as inactivity. 0 disables.
++BLE_HOLD_KEEPALIVE = _env_float('SPHERO_BLE_HOLD_KEEPALIVE', 30.0)
+ 
+ # Sensor stream left running after connect (see _apply_sensor_stream). Defaults
+ # come from the env so the spawn chain (worker agent / webserver -> websocket
+@@ -198,7 +223,7 @@ def pending_connect_marker(label=''):
+         fd = open(_pending_lock_path(), 'a')
+         # Blocking: a checker holds LOCK_EX only for microseconds.
+         fcntl.flock(fd, fcntl.LOCK_SH)
+-        print(f'[ble-gate] pending-connect marker taken for {label}')
++        print(f'[ble-gate] t={_epoch():.3f} pending-connect marker taken for {label}')
+     except OSError as e:
+         print(f'[ble-gate] no pending-connect marker for {label}: {e}')
+         if fd is not None:
+@@ -213,7 +238,7 @@ def pending_connect_marker(label=''):
+             except OSError:
+                 pass
+             fd.close()
+-            print(f'[ble-gate] pending-connect marker dropped for {label}')
++            print(f'[ble-gate] t={_epoch():.3f} pending-connect marker dropped for {label}')
+ 
+ 
+ def pending_connects() -> bool:
+@@ -235,6 +260,70 @@ def pending_connects() -> bool:
+         fd.close()
+ 
+ 
++class PreConnectBeacon:
++    """
++    Repeat 'initializing' / 'connecting' on /status until the node exists.
++
++    Publishes immediately on every stage change and then every `period`
++    seconds: /status is volatile and the first sends go out before DDS has
++    matched any subscriber. A daemon thread; stop() before the publisher's
++    node is destroyed. Does nothing when SPHERO_BLE_PRECONNECT_STATUS=0.
++    """
++
++    def __init__(self, publisher, sphero_name, spawn_id, period=BLE_PRECONNECT_REPEAT):
++        self._pub = publisher
++        self._name = sphero_name
++        self._spawn_id = spawn_id
++        self._period = period
++        self._stage = None
++        self._lock = threading.Lock()
++        self._stop = threading.Event()
++        self._thread = None
++
++    def set_stage(self, stage):
++        """Switch to stage, log the transition and publish it right away."""
++        if not BLE_PRECONNECT_STATUS:
++            return
++        with self._lock:
++            if stage == self._stage:
++                return
++            self._stage = stage
++        print(f'[ble-gate] t={_epoch():.3f} {self._name} stage={stage} '
++              f'spawn_id={self._spawn_id}', flush=True)
++        self._publish()
++        if self._thread is None:
++            self._thread = threading.Thread(target=self._run, daemon=True)
++            self._thread.start()
++
++    def stop(self):
++        """Stop repeating; safe to call more than once."""
++        self._stop.set()
++        if self._thread is not None:
++            self._thread.join(timeout=2.0)
++            self._thread = None
++
++    def _publish(self):
++        with self._lock:
++            stage = self._stage
++        if stage is None or self._stop.is_set():
++            return
++        payload = {
++            'sphero_name': self._name,
++            'timestamp': int(_epoch()),
++            'connection_state': stage,
++            'spawn_id': self._spawn_id,
++            'holding': False,
++        }
++        try:
++            self._pub.publish(String(data=json.dumps(payload)))
++        except Exception as e:
++            print(f'[ble-gate] pre-connect /status publish failed: {e}')
++
++    def _run(self):
++        while not self._stop.wait(self._period):
++            self._publish()
++
++
+ def _stream_is_managed(robot, wanted, interval_ms) -> bool:
+     """Report whether _apply_sensor_stream will (re)start a trimmed stream on robot."""
+     if not wanted or wanted == [SENSOR_STREAM_KEEP_DEFAULT] or interval_ms <= 0:
+@@ -360,6 +449,28 @@ class SpheroInstanceDeviceController(Node):
+         self._quiet_hold = False
+         self._hold_t0 = None
+         self._settle_t0 = None
++        self._gate_view = ('none', ())
++        # Worker agent's connect queue for this host (see ble_connect_queue).
++        self.spawn_id = os.environ.get(ENV_SPAWN_ID) or None
++        self._queue = None
++        self._queue_rx = None  # time.monotonic() of the last good queue message
++        if BLE_QUIET_GATE and BLE_GATE_SOURCE != 'flock':
++            queue_topic = connect_queue_topic(resolve_host())
++            self.connect_queue_sub = self.create_subscription(
++                String, queue_topic, self._on_connect_queue, connect_queue_qos())
++            self.get_logger().info(f'[ble-gate] listening on {queue_topic} '
++                                   f'(source={BLE_GATE_SOURCE}, spawn_id={self.spawn_id})')
++        # Fleet hold (see BLE_FLEET_HOLD): pending until a release names us.
++        self._connected_at = _epoch()  # wall clock of the initial connect
++        self._fleet_hold = BLE_FLEET_HOLD and BLE_QUIET_GATE
++        self._fleet_t0 = None
++        self._last_keepalive = None
++        if BLE_FLEET_HOLD and not BLE_QUIET_GATE:
++            self.get_logger().warning(
++                '[ble-gate] SPHERO_BLE_FLEET_HOLD ignored: SPHERO_BLE_QUIET_GATE=0')
++        if self._fleet_hold:
++            self.fleet_release_sub = self.create_subscription(
++                String, FLEET_RELEASE_TOPIC, self._on_fleet_release, connect_queue_qos())
+ 
+         # Create timers
+         self.sensor_timer = self.create_timer(self.sensor_period, self.publish_sensors)
+@@ -410,16 +521,29 @@ class SpheroInstanceDeviceController(Node):
+         now = time.monotonic()
+         self._quiet_hold = True
+         self._hold_t0 = now
+-        if pending_connects():
++        self._last_keepalive = None
++        if self._fleet_hold:
++            if self._fleet_t0 is None:
++                self._fleet_t0 = now
+             self._settle_t0 = None
++            self._gate_view = ('fleet', ())
+             self.get_logger().info(
+-                f'[ble-gate] {self.sphero_name} quiet: other robots on this host are '
+-                f'still connecting; holding up to {BLE_QUIET_MAX_HOLD:.1f} s')
++                f'[ble-gate] t={_epoch():.3f} {self.sphero_name} fleet hold: waiting for '
++                f'{FLEET_RELEASE_TOPIC} naming spawn_id={self.spawn_id}; cap '
++                f'{BLE_FLEET_HOLD_MAX:.0f} s ({now - self._fleet_t0:.1f} s held so far)')
++            return
++        pending, source, names = self._pending_connects_now(now)
++        self._gate_view = (source, tuple(names))
++        if pending:
++            self._settle_t0 = None
++            self.get_logger().info(
++                f'[ble-gate] {self.sphero_name} quiet: waiting on {self._waiting_text()} '
++                f'(source={source}); holding up to {BLE_QUIET_MAX_HOLD:.1f} s')
+         else:
+             self._settle_t0 = now
+             self.get_logger().info(
+-                f'[ble-gate] {self.sphero_name}: no pending connects; starting after '
+-                f'{BLE_QUIET_SETTLE:.1f} s settle')
++                f'[ble-gate] {self.sphero_name}: no pending connects (source={source}); '
++                f'starting after {BLE_QUIET_SETTLE:.1f} s settle')
+ 
+     def _quiet_gate_tick(self):
+         """Gate timer: release once the queue stays empty, or at the max hold."""
+@@ -427,9 +551,25 @@ class SpheroInstanceDeviceController(Node):
+         if not self._quiet_hold or self.ble_link_down:
+             return
+         now = time.monotonic()
++        self._hold_keepalive(now)
++        if self._fleet_hold:
++            if now - self._fleet_t0 >= BLE_FLEET_HOLD_MAX:
++                self.get_logger().warning(
++                    f'[ble-gate] t={_epoch():.3f} {self.sphero_name} fleet hold cap '
++                    f'{BLE_FLEET_HOLD_MAX:.0f} s reached without a release; releasing itself')
++                self._end_fleet_hold('cap', None, 'cap')
++            return
+         if now - self._hold_t0 >= BLE_QUIET_MAX_HOLD:
+             self._quiet_gate_release('timeout')
+-        elif pending_connects():
++            return
++        pending, source, names = self._pending_connects_now(now)
++        view = (source, tuple(names))
++        if view != self._gate_view:
++            self._gate_view = view
++            self.get_logger().info(
++                f'[ble-gate] {self.sphero_name} now waiting on {self._waiting_text()} '
++                f'(source={source}) after {now - self._hold_t0:.1f} s')
++        if pending:
+             self._settle_t0 = None
+         elif self._settle_t0 is None:
+             self._settle_t0 = now
+@@ -441,11 +581,112 @@ class SpheroInstanceDeviceController(Node):
+         waited = time.monotonic() - self._hold_t0
+         self._quiet_hold = False
+         self.get_logger().info(
+-            f'[ble-gate] {self.sphero_name} released (reason={reason}) '
+-            f'after {waited:.1f} s')
++            f'[ble-gate] {self.sphero_name} released (reason={reason}, '
++            f'source={self._gate_view[0]}) after {waited:.1f} s')
+         self._start_transmitting()
+         self.publish_connection_state('connected')
+ 
++    def _hold_keepalive(self, now):
++        """One cheap round trip every BLE_HOLD_KEEPALIVE s while holding.
++
++        spherov2 also pings on the firmware's will-sleep notification, but that
++        path has only been bench-checked for 60 s holds; a fleet hold can last
++        many minutes. Errors are only logged: the disconnect listener owns drop
++        detection.
++        """
++        if BLE_HOLD_KEEPALIVE <= 0:
++            return
++        last = self._last_keepalive if self._last_keepalive is not None else self._hold_t0
++        if now - last < BLE_HOLD_KEEPALIVE:
++            return
++        self._last_keepalive = now
++        try:
++            self.sphero.check_link()
++        except Exception as e:
++            self.get_logger().warning(
++                f'[ble-gate] {self.sphero_name} hold keepalive failed: {e}',
++                throttle_duration_sec=30.0)
++
++    def _on_fleet_release(self, msg):
++        """/fleet/ble_release subscriber: end the fleet hold if it names us."""
++        if not self._fleet_hold:
++            return
++        release = parse_release(msg.data)
++        if release is None:
++            self.get_logger().warning(
++                f'[ble-gate] ignoring malformed {FLEET_RELEASE_TOPIC} message: {msg.data!r}',
++                throttle_duration_sec=30.0)
++            return
++        matches, why = release_matches(release, self.spawn_id, self._connected_at,
++                                       BLE_FLEET_RELEASE_SKEW)
++        if not matches:
++            if why != 'not_named':
++                self.get_logger().warning(
++                    f'[ble-gate] {self.sphero_name} ignoring fleet release '
++                    f'seq={release.get("seq")}: {why}')
++            return
++        self._end_fleet_hold(release.get('reason'), release.get('seq'), why)
++
++    def _end_fleet_hold(self, reason, seq, match):
++        """Leave the fleet hold; the per-host gate then decides (normally at once)."""
++        now = time.monotonic()
++        held = now - self._fleet_t0 if self._fleet_t0 is not None else 0.0
++        self._fleet_hold = False
++        self.get_logger().info(
++            f'[ble-gate] t={_epoch():.3f} {self.sphero_name} fleet release '
++            f'(reason={reason}, seq={seq}, match={match}) after {held:.1f} s held')
++        if not self._quiet_hold or self.ble_link_down:
++            return  # a reconnect in progress re-enters the per-host gate itself
++        pending, source, names = self._pending_connects_now(now)
++        self._gate_view = (source, tuple(names))
++        if not pending:
++            self._quiet_gate_release(f'fleet_{reason}')
++            return
++        self._hold_t0 = now
++        self._settle_t0 = None
++        self.get_logger().info(
++            f'[ble-gate] {self.sphero_name} per-host gate still waiting on '
++            f'{self._waiting_text()} (source={source})')
++
++    def _waiting_text(self):
++        source, names = self._gate_view
++        if source == 'queue':
++            return '[' + ', '.join(names) + ']' if names else 'nobody'
++        if source == 'awaiting_queue':
++            return 'first connect_queue message'
++        return 'flock holders' if names else 'nobody'
++
++    def _on_connect_queue(self, msg):
++        """connect_queue subscriber: keep the latest well-formed queue."""
++        queue = parse_queue(msg.data)
++        if queue is None:
++            self.get_logger().warning(
++                f'[ble-gate] ignoring malformed connect_queue message: {msg.data!r}',
++                throttle_duration_sec=30.0)
++            return
++        self._queue = queue
++        self._queue_rx = time.monotonic()
++
++    def _pending_connects_now(self, now):
++        """
++        Report whether other robots on this host are still connecting.
++
++        Returns (pending, source, names). source is 'queue' (the worker
++        agent's connect_queue; this robot's own entry is ignored),
++        'awaiting_queue' (none heard yet, still inside QUEUE_WAIT: stay
++        quiet), 'flock' (fallback), or 'none' (queue-only mode, no queue).
++        """
++        if BLE_GATE_SOURCE != 'flock':
++            if self._queue_rx is not None and now - self._queue_rx <= BLE_QUEUE_STALE:
++                names = others_pending(self._queue, self.sphero_name)
++                return bool(names), 'queue', names
++            if self._queue_rx is None and now - self._hold_t0 < BLE_QUEUE_WAIT:
++                return True, 'awaiting_queue', []
++            if BLE_GATE_SOURCE == 'queue':
++                return False, 'none', []
++        held = pending_connects()
++        return held, 'flock', (['flock'] if held else [])
++
+     def _apply_initial_leds(self):
+         """Set the startup LEDs and heading arrow (a fresh connection starts dark)."""
+         # Initial front and back LEDs
+@@ -1014,7 +1255,11 @@ class SpheroInstanceDeviceController(Node):
+                 'health': 'GOOD' if battery_percentage > 10 else 'DEAD',
+                 'status': 'FULL' if battery_percentage >= 100 else 'DISCHARGING'
+             },
+-            'is_healthy': self.sphero.is_healthy()
++            'is_healthy': self.sphero.is_healthy(),
++            # BLE quiet gate holding (connected, stream/LEDs deferred).
++            'holding': bool(self._quiet_hold),
++            # Worker-agent spawn identity (SPHERO_SPAWN_ID), None if not spawned by one.
++            'spawn_id': self.spawn_id,
+         }
+ 
+     def publish_connection_state(self, state):
+@@ -1294,6 +1539,7 @@ def main(args=None):
+     rclpy.init(args=args)
+     node = None
+     temp_node = None
++    beacon = None
+     shutdown_requested = False
+ 
+     def signal_handler(_sig, _frame):
+@@ -1330,6 +1576,14 @@ def main(args=None):
+         topic_name_safe = sphero_name.replace("-", "_")
+         topic_prefix = f'sphero/{topic_name_safe}'
+ 
++        # Report 'initializing' (until this host's connect lock is ours) then
++        # 'connecting' on /status, repeated until the node takes over /status.
++        spawn_id = os.environ.get(ENV_SPAWN_ID) or None
++        beacon = PreConnectBeacon(
++            temp_node.create_publisher(String, f'{topic_prefix}/status', 10),
++            sphero_name, spawn_id)
++        beacon.set_stage('initializing')
++
+         # Scan + connect, serialized per host (see ble_connect_lock) with retry.
+         # BlueZ rejects parallel connects on one adapter, so only one process on a
+         # host runs find_toy + the SpheroEduAPI connect at a time. We enter the
+@@ -1352,6 +1606,7 @@ def main(args=None):
+                 attempt_cm = None
+                 try:
+                     with ble_connect_lock(label=sphero_name):
++                        beacon.set_stage('connecting')
+                         # Scan (contends on the adapter too, so inside the lock).
+                         robot = scanner.find_toy(toy_name=sphero_name)
+                         # Manual __enter__ = the BLE connect. Kept open past the lock.
+@@ -1363,7 +1618,8 @@ def main(args=None):
+                         # Success: hand off the context manager and leave the lock.
+                         cm = attempt_cm
+                         connected = True
+-                    print(f"Connected to {sphero_name} (attempt {attempt}/{max_attempts})")
++                    print(f"[ble-gate] t={_epoch():.3f} Connected to {sphero_name} "
++                          f"(attempt {attempt}/{max_attempts})", flush=True)
+                     break
+                 except Exception as connect_error:
+                     last_error = connect_error
+@@ -1383,9 +1639,10 @@ def main(args=None):
+                         print(f"Retrying {sphero_name} in {retry_backoff}s...")
+                         time.sleep(retry_backoff)
+ 
++        beacon.stop()
+         if not connected:
+             # All attempts failed - publish error status via temp_node before exiting.
+-            print(f"✗ Failed to connect to Sphero {sphero_name} after "
++            print(f"[ble-gate] t={_epoch():.3f} ✗ Failed to connect to Sphero {sphero_name} after "
+                   f"{max_attempts} attempts: {last_error}")
+ 
+             error_pub = temp_node.create_publisher(String, f'{topic_prefix}/device_error', 10)
+@@ -1393,7 +1650,8 @@ def main(args=None):
+             error_msg.data = json.dumps({
+                 'error': error_code,
+                 'sphero_name': sphero_name,
+-                'message': str(last_error)
++                'message': str(last_error),
++                'spawn_id': spawn_id,
+             })
+ 
+             # Publish multiple times and spin to ensure delivery
+@@ -1473,6 +1731,8 @@ def main(args=None):
+         traceback.print_exc()
+ 
+     finally:
++        if beacon is not None:
++            beacon.stop()
+         # Clean up temporary node if it exists
+         if temp_node:
+             temp_node.destroy_node()
+diff --git a/src/sphero_instance_controller/test/test_ble_connect_queue.py b/src/sphero_instance_controller/test/test_ble_connect_queue.py
+new file mode 100644
+index 0000000..457d02d
+--- /dev/null
++++ b/src/sphero_instance_controller/test/test_ble_connect_queue.py
+@@ -0,0 +1,53 @@
++"""Unit tests for the shared connect-queue helpers (topic naming, parsing)."""
++import json
++import socket
++
++from sphero_instance_controller import ble_connect_queue as cq
++
++
++def test_host_token_sanitises():
++    assert cq.host_token('rpi4-node01') == 'rpi4_node01'
++    assert cq.host_token('rpi5-main.local') == 'rpi5_main_local'
++    assert cq.host_token('4pi') == 'h_4pi'
++    assert cq.host_token('') == 'unknown'
++
++
++def test_topic_matches_for_both_sides():
++    assert cq.connect_queue_topic('rpi4-node03') == '/worker/rpi4_node03/connect_queue'
++
++
++def test_resolve_host_env_override(monkeypatch):
++    monkeypatch.setenv(cq.ENV_WORKER_HOST, 'rpi4-node02')
++    assert cq.resolve_host() == 'rpi4-node02'
++    monkeypatch.delenv(cq.ENV_WORKER_HOST)
++    assert cq.resolve_host() == socket.gethostname()
++
++
++def test_parse_queue_rejects_bad_input():
++    for bad in (None, '', 'nope', '[]', '{}', '{"pending": 3}'):
++        assert cq.parse_queue(bad) is None
++    q = cq.parse_queue(json.dumps({'pending': []}))
++    assert q == {'pending': []}
++
++
++def test_others_pending_excludes_self_and_junk():
++    q = {'pending': [{'name': 'SB-A'}, {'name': 'SB-SELF'}, 'junk', {'x': 1}]}
++    assert cq.others_pending(q, 'SB-SELF') == ['SB-A']
++
++
++def test_release_matches_rules():
++    rel = {'spawn_ids': ['a', 'b'], 'stamp': 100.0}
++    assert cq.release_matches(rel, 'b', 500.0, 2.0) == (True, 'named')
++    assert cq.release_matches(rel, 'c', 50.0, 2.0) == (False, 'not_named')
++    star = {'spawn_ids': ['*'], 'stamp': 100.0}
++    assert cq.release_matches(star, 'c', 99.0, 2.0)[0]
++    assert cq.release_matches(star, 'c', 102.0, 2.0)[0]
++    assert cq.release_matches(star, 'c', 102.5, 2.0)[1].startswith('stale_release_all')
++    assert cq.release_matches({'spawn_ids': ['*']}, 'c', 1.0, 2.0) == (
++        False, 'release_all_without_stamp')
++
++
++def test_parse_release():
++    assert cq.parse_release('{"spawn_ids": []}') == {'spawn_ids': []}
++    for bad in (None, 'x', '{}', '{"spawn_ids": "*"}'):
++        assert cq.parse_release(bad) is None
+diff --git a/src/sphero_instance_controller/test/test_ble_liveness.py b/src/sphero_instance_controller/test/test_ble_liveness.py
+index 69e6a4b..e6686e9 100644
+--- a/src/sphero_instance_controller/test/test_ble_liveness.py
++++ b/src/sphero_instance_controller/test/test_ble_liveness.py
+@@ -77,6 +77,14 @@ def node(monkeypatch):
+     n._quiet_hold = False
+     n._hold_t0 = None
+     n._settle_t0 = None
++    n._gate_view = ('none', ())
++    n.spawn_id = None
++    n._queue = None
++    n._queue_rx = None
++    n._fleet_hold = False
++    n._fleet_t0 = None
++    n._last_keepalive = None
++    n._connected_at = 0.0
+     monkeypatch.setattr(dev.rclpy, 'spin_once', lambda *a, **k: None)
+     yield n
+     n.stop_reconnect_beacon()
+diff --git a/src/sphero_instance_controller/test/test_ble_quiet_gate.py b/src/sphero_instance_controller/test/test_ble_quiet_gate.py
+index efb18aa..df4f429 100644
+--- a/src/sphero_instance_controller/test/test_ble_quiet_gate.py
++++ b/src/sphero_instance_controller/test/test_ble_quiet_gate.py
+@@ -50,6 +50,10 @@ def gated(node, pending, monkeypatch):  # noqa: F811
+     monkeypatch.setattr(dev, 'BLE_QUIET_GATE', True)
+     monkeypatch.setattr(dev, 'BLE_QUIET_SETTLE', 3.0)
+     monkeypatch.setattr(dev, 'BLE_QUIET_MAX_HOLD', 60.0)
++    # The flock source: these tests cover the fallback path; the queue
++    # source is covered further down (queue_gated).
++    monkeypatch.setattr(dev, 'BLE_GATE_SOURCE', 'flock')
++    monkeypatch.setattr(dev, 'BLE_HOLD_KEEPALIVE', 0.0)  # covered separately
+     clock = [1000.0]
+     monkeypatch.setattr(dev, 'time', types.SimpleNamespace(
+         monotonic=lambda: clock[0], sleep=lambda _s: None))
+@@ -122,7 +126,7 @@ def test_hold_defers_setup_while_neighbours_connect(gated):
+         n._quiet_gate_enter()
+         assert n._quiet_hold
+         assert setup_calls(n) == (0, 0, 0)
+-        assert 'still connecting' in logs(n)[-1]
++        assert 'waiting on flock holders (source=flock)' in logs(n)[-1]
+ 
+ 
+ def test_hold_silences_probe_sensors_and_battery(gated):
+@@ -157,7 +161,7 @@ def test_release_needs_queue_empty_for_whole_settle(gated):
+     assert setup_calls(n) == (1, 3, 1)
+     n.sphero.set_matrix.assert_called_once_with('arrow_right', None, 128, 0, 256)
+     assert states(n)[-1] == 'connected'
+-    assert 'released (reason=queue_empty) after 16.5 s' in logs(n)[-1]
++    assert 'released (reason=queue_empty, source=flock) after 16.5 s' in logs(n)[-1]
+ 
+ 
+ def test_no_pending_connects_starts_after_settle(gated):
+@@ -179,7 +183,7 @@ def test_max_hold_releases_with_timeout(gated):
+         assert n._quiet_hold
+         advance(gated, 1)
+         assert not n._quiet_hold
+-    assert 'released (reason=timeout) after 60.0 s' in logs(n)[-1]
++    assert 'released (reason=timeout, source=flock) after 60.0 s' in logs(n)[-1]
+     assert setup_calls(n) == (1, 3, 1)
+ 
+ 
+@@ -308,3 +312,397 @@ def test_reconnect_stops_stream_inside_lock(node, monkeypatch):  # noqa: F811
+     assert events == ['lock', 'connect', ('quiet', new_robot, ['attitude'], 500),
+                       'unlock', 'rebind']
+     node.stop_reconnect_beacon()
++
++
++# ----- worker-agent connect queue (source=auto) -----
++
++@pytest.fixture
++def queue_gated(gated, monkeypatch):
++    """The gated node on the queue source; the flock fallback is a fake."""
++    monkeypatch.setattr(dev, 'BLE_GATE_SOURCE', 'auto')
++    monkeypatch.setattr(dev, 'BLE_QUIET_SETTLE', 1.0)
++    monkeypatch.setattr(dev, 'BLE_QUIET_MAX_HOLD', 120.0)
++    monkeypatch.setattr(dev, 'BLE_QUEUE_WAIT', 5.0)
++    monkeypatch.setattr(dev, 'BLE_QUEUE_STALE', 15.0)
++    flock = types.SimpleNamespace(held=False, calls=0)
++
++    def fake_pending():
++        flock.calls += 1
++        return flock.held
++    monkeypatch.setattr(dev, 'pending_connects', fake_pending)
++    gated.flock = flock
++    return gated
++
++
++def queue(n, *names):
++    """Deliver a connect_queue message listing names (as the agent would)."""
++    n._on_connect_queue(String(data=json.dumps({
++        'host': 'rpi4-node01', 'seq': 1, 'stamp': 0.0,
++        'pending': [{'name': x, 'spawn_id': 'id-' + x, 'since': 0.0,
++                     'stage': 'spawned'} for x in names]})))
++
++
++def test_queue_holds_while_others_listed(queue_gated):
++    n = queue_gated.node
++    queue(n, 'SB-TEST', 'SB-OTHER')
++    n._quiet_gate_enter()
++    assert n._quiet_hold
++    assert 'waiting on [SB-OTHER] (source=queue)' in logs(n)[-1]
++    for _ in range(6):
++        advance(queue_gated, 5)
++        queue(n, 'SB-TEST', 'SB-OTHER')  # the agent's 5 s refresh
++    assert n._quiet_hold
++    assert setup_calls(n) == (0, 0, 0)
++    assert queue_gated.flock.calls == 0  # the queue is authoritative
++
++
++def test_queue_listing_only_self_releases_after_settle(queue_gated):
++    n = queue_gated.node
++    queue(n, 'SB-TEST')  # the agent hasn't seen our 'connected' yet
++    n._quiet_gate_enter()
++    assert 'no pending connects (source=queue)' in logs(n)[-1]
++    advance(queue_gated, 0.5)
++    assert n._quiet_hold
++    advance(queue_gated, 0.5)
++    assert not n._quiet_hold
++    assert setup_calls(n) == (1, 3, 1)
++    assert 'released (reason=queue_empty, source=queue) after 1.0 s' in logs(n)[-1]
++
++
++def test_queue_change_is_logged_once_and_readd_resets_settle(queue_gated):
++    n = queue_gated.node
++    queue(n, 'SB-A', 'SB-B')
++    n._quiet_gate_enter()
++    queue(n, 'SB-B')
++    advance(queue_gated, 2)
++    advance(queue_gated, 2)
++    changes = [m for m in logs(n) if 'now waiting on' in m]
++    assert changes == ['[ble-gate] SB-TEST now waiting on [SB-B] (source=queue) after 2.0 s']
++    queue(n)
++    advance(queue_gated, 0.5)      # empty: settle starts
++    queue(n, 'SB-C')               # a respawn lands inside the settle
++    advance(queue_gated, 0.5)
++    queue(n)
++    advance(queue_gated, 0.5)      # settle restarts here
++    advance(queue_gated, 0.5)
++    assert n._quiet_hold
++    advance(queue_gated, 0.5)
++    assert not n._quiet_hold
++
++
++def test_no_queue_yet_stays_quiet_then_falls_back_to_flock(queue_gated):
++    n = queue_gated.node
++    queue_gated.flock.held = True
++    n._quiet_gate_enter()
++    assert 'waiting on first connect_queue message (source=awaiting_queue)' in logs(n)[-1]
++    for _ in range(9):
++        advance(queue_gated, 0.5)  # 4.5 s: still inside QUEUE_WAIT
++    assert n._quiet_hold and queue_gated.flock.calls == 0
++    advance(queue_gated, 0.5)
++    assert n._quiet_hold and queue_gated.flock.calls == 1
++    assert 'waiting on flock holders (source=flock)' in logs(n)[-1]
++    queue_gated.flock.held = False
++    advance(queue_gated, 0.5)
++    advance(queue_gated, 1.0)
++    assert not n._quiet_hold
++    assert 'source=flock' in logs(n)[-1]
++
++
++def test_late_queue_inside_wait_takes_over(queue_gated):
++    n = queue_gated.node
++    n._quiet_gate_enter()
++    advance(queue_gated, 2)
++    queue(n, 'SB-OTHER')
++    advance(queue_gated, 10)
++    assert n._quiet_hold and queue_gated.flock.calls == 0
++
++
++def test_stale_queue_falls_back_to_flock(queue_gated):
++    n = queue_gated.node
++    queue(n, 'SB-OTHER')
++    n._quiet_gate_enter()
++    advance(queue_gated, 15)
++    assert n._quiet_hold and queue_gated.flock.calls == 0
++    advance(queue_gated, 0.5)      # agent silent > QUEUE_STALE: dead agent
++    assert queue_gated.flock.calls == 1
++    advance(queue_gated, 1.0)
++    assert not n._quiet_hold
++
++
++def test_source_flock_ignores_queue(queue_gated, monkeypatch):
++    monkeypatch.setattr(dev, 'BLE_GATE_SOURCE', 'flock')
++    n = queue_gated.node
++    queue(n, 'SB-OTHER')
++    n._quiet_gate_enter()
++    advance(queue_gated, 0.5)
++    advance(queue_gated, 0.5)
++    assert not n._quiet_hold
++
++
++def test_source_queue_never_uses_flock(queue_gated, monkeypatch):
++    monkeypatch.setattr(dev, 'BLE_GATE_SOURCE', 'queue')
++    n = queue_gated.node
++    queue_gated.flock.held = True
++    n._quiet_gate_enter()
++    advance(queue_gated, 5)
++    advance(queue_gated, 1)
++    assert not n._quiet_hold
++    assert queue_gated.flock.calls == 0
++
++
++def test_malformed_queue_is_ignored(queue_gated):
++    n = queue_gated.node
++    for bad in ('not json', '[]', '{"pending": "x"}'):
++        n._on_connect_queue(String(data=bad))
++    assert n._queue_rx is None
++    assert n.get_logger().warning.called
++
++
++def test_queue_max_hold_times_out_at_120(queue_gated):
++    n = queue_gated.node
++    queue(n, 'SB-STUCK')
++    n._quiet_gate_enter()
++    for _ in range(11):
++        advance(queue_gated, 10)
++        queue(n, 'SB-STUCK')       # agent refreshes every 5 s
++    assert n._quiet_hold
++    advance(queue_gated, 10)
++    assert not n._quiet_hold
++    assert 'released (reason=timeout, source=queue) after 120.0 s' in logs(n)[-1]
++
++
++def test_default_hold_and_settle():
++    import os
++    if 'SPHERO_BLE_QUIET_MAX_HOLD' not in os.environ:
++        assert dev.BLE_QUIET_MAX_HOLD == 120.0
++    if 'SPHERO_BLE_QUIET_SETTLE' not in os.environ:
++        assert dev.BLE_QUIET_SETTLE == 1.0
++
++
++def test_status_payload_reports_holding_and_spawn_id(queue_gated):
++    n = queue_gated.node
++    n.spawn_id = 'abc123'
++    queue(n, 'SB-OTHER')
++    n._quiet_gate_enter()
++    n.publish_connection_state('connected')
++    payload = json.loads(n.status_pub.publish.call_args.args[0].data)
++    assert payload['holding'] is True and payload['spawn_id'] == 'abc123'
++    queue(n)
++    advance(queue_gated, 0.5)
++    advance(queue_gated, 1.0)
++    payload = json.loads(n.status_pub.publish.call_args.args[0].data)
++    assert payload['connection_state'] == 'connected'
++    assert payload['holding'] is False
++
++
++# ----- pre-connect /status beacon -----
++
++def _beacon_states(pub):
++    return [json.loads(c.args[0].data) for c in pub.publish.call_args_list]
++
++
++def test_preconnect_beacon_stages_and_repeats(monkeypatch):
++    import time as real_time
++    monkeypatch.setattr(dev, 'BLE_PRECONNECT_STATUS', True)
++    pub = MagicMock()
++    b = dev.PreConnectBeacon(pub, 'SB-TEST', 'sid', period=0.02)
++    b.set_stage('initializing')
++    first = _beacon_states(pub)[0]
++    assert first['connection_state'] == 'initializing'
++    assert first['spawn_id'] == 'sid' and first['holding'] is False
++    assert first['sphero_name'] == 'SB-TEST'
++    b.set_stage('connecting')
++    real_time.sleep(0.1)
++    b.stop()
++    got = [p['connection_state'] for p in _beacon_states(pub)]
++    assert got[0] == 'initializing' and got[1] == 'connecting'
++    assert got.count('connecting') >= 3  # repeated while waiting
++    n = pub.publish.call_count
++    real_time.sleep(0.05)
++    assert pub.publish.call_count == n   # stopped
++
++
++def test_preconnect_beacon_disabled(monkeypatch):
++    monkeypatch.setattr(dev, 'BLE_PRECONNECT_STATUS', False)
++    pub = MagicMock()
++    b = dev.PreConnectBeacon(pub, 'SB-TEST', None, period=0.01)
++    b.set_stage('initializing')
++    b.stop()
++    pub.publish.assert_not_called()
++
++
++# ----- fleet hold (/fleet/ble_release) -----
++
++CONNECTED_AT = 1763300000.0
++
++
++@pytest.fixture
++def fleet(queue_gated, monkeypatch):
++    """A fleet-hold robot (spawn_id 'sid-me') on the queue source."""
++    monkeypatch.setattr(dev, 'BLE_FLEET_HOLD_MAX', 900.0)
++    monkeypatch.setattr(dev, 'BLE_FLEET_RELEASE_SKEW', 2.0)
++    n = queue_gated.node
++    n.spawn_id = 'sid-me'
++    n._fleet_hold = True
++    n._connected_at = CONNECTED_AT
++    return queue_gated
++
++
++def release(n, spawn_ids, stamp=CONNECTED_AT + 60, seq=1, reason='deploy_complete'):
++    n._on_fleet_release(String(data=json.dumps(
++        {'seq': seq, 'stamp': stamp, 'spawn_ids': spawn_ids, 'reason': reason})))
++
++
++def test_fleet_hold_ignores_empty_queue_and_max_hold(fleet):
++    n = fleet.node
++    queue(n)                       # nobody else connecting on this Pi
++    n._quiet_gate_enter()
++    assert n._quiet_hold
++    assert 'fleet hold: waiting for /fleet/ble_release naming spawn_id=sid-me' in logs(n)[-1]
++    for _ in range(60):            # 300 s: past the 120 s per-host cap
++        advance(fleet, 5)
++        queue(n)
++        n.publish_heartbeat()
++    assert n._quiet_hold
++    assert setup_calls(n) == (0, 0, 0)
++    payload = json.loads(n.status_pub.publish.call_args.args[0].data)
++    assert payload['connection_state'] == 'connected' and payload['holding'] is True
++
++
++def test_fleet_release_naming_us_releases_at_once(fleet):
++    n = fleet.node
++    queue(n)
++    n._quiet_gate_enter()
++    advance(fleet, 100)
++    queue(n)
++    release(n, ['sid-other'])      # not us: still holding, no warning
++    assert n._quiet_hold
++    assert not n.get_logger().warning.called
++    release(n, ['sid-other', 'sid-me'], seq=4)
++    assert not n._quiet_hold
++    assert setup_calls(n) == (1, 3, 1)
++    text = logs(n)
++    assert any('fleet release (reason=deploy_complete, seq=4, match=named) after 100.0 s held'
++               in m for m in text)
++    assert 'released (reason=fleet_deploy_complete, source=queue)' in text[-1]
++    payload = json.loads(n.status_pub.publish.call_args.args[0].data)
++    assert payload['holding'] is False
++
++
++def test_release_all_star_releases(fleet):
++    n = fleet.node
++    queue(n)
++    n._quiet_gate_enter()
++    release(n, ['*'], stamp=CONNECTED_AT + 5, reason='manual')
++    assert not n._quiet_hold
++    assert any('match=release_all' in m for m in logs(n))
++
++
++def test_stale_release_all_is_ignored(fleet):
++    n = fleet.node
++    queue(n)
++    n._quiet_gate_enter()
++    release(n, ['*'], stamp=CONNECTED_AT - 300)   # latched from an earlier deploy
++    assert n._quiet_hold and n._fleet_hold
++    warn = n.get_logger().warning.call_args.args[0]
++    assert 'stale_release_all (300.0 s before connect)' in warn
++    release(n, ['*'], stamp=CONNECTED_AT - 1.5)   # inside the 2 s skew
++    assert not n._quiet_hold
++
++
++def test_old_named_release_never_matches_new_spawn(fleet):
++    n = fleet.node
++    queue(n)
++    n._quiet_gate_enter()
++    release(n, ['sid-previous-process'], stamp=CONNECTED_AT + 999)
++    assert n._quiet_hold
++
++
++def test_fleet_cap_releases_with_warning(fleet):
++    n = fleet.node
++    queue(n)
++    n._quiet_gate_enter()
++    for _ in range(179):
++        advance(fleet, 5)
++        queue(n)
++    assert n._quiet_hold
++    advance(fleet, 5)
++    assert not n._quiet_hold
++    assert 'fleet hold cap 900 s reached' in n.get_logger().warning.call_args.args[0]
++    assert 'released (reason=fleet_cap' in logs(n)[-1]
++
++
++def test_fleet_release_hands_over_to_per_host_gate(fleet):
++    n = fleet.node
++    queue(n, 'SB-NEIGHBOUR')       # a neighbour is still connecting on this Pi
++    n._quiet_gate_enter()
++    release(n, ['sid-me'])
++    assert n._quiet_hold and not n._fleet_hold
++    assert 'per-host gate still waiting on [SB-NEIGHBOUR]' in logs(n)[-1]
++    queue(n)
++    advance(fleet, 0.5)
++    advance(fleet, 1.0)
++    assert not n._quiet_hold
++
++
++def test_after_fleet_release_reconnect_uses_per_host_rule(fleet):
++    n = fleet.node
++    queue(n)
++    n._quiet_gate_enter()
++    release(n, ['sid-me'])
++    n.mark_link_down('test')
++    queue(n)
++    n.rebind_connection(MagicMock(), MagicMock())
++    assert 'no pending connects (source=queue)' in logs(n)[-2]
++    assert not n._fleet_hold
++    advance(fleet, 0.5)
++    advance(fleet, 1.0)
++    assert not n._quiet_hold
++    n.stop_reconnect_beacon()
++
++
++def test_reconnect_during_fleet_hold_keeps_holding(fleet):
++    n = fleet.node
++    queue(n)
++    n._quiet_gate_enter()
++    advance(fleet, 50)
++    n.mark_link_down('test')
++    n.rebind_connection(MagicMock(), MagicMock())
++    assert n._quiet_hold and n._fleet_hold
++    assert '(50.0 s held so far)' in [m for m in logs(n) if 'fleet hold' in m][-1]
++    n.stop_reconnect_beacon()
++
++
++def test_no_fleet_hold_is_old_behaviour(queue_gated):
++    n = queue_gated.node
++    assert n._fleet_hold is False
++    release(n, ['*'], stamp=CONNECTED_AT + 1)  # ignored entirely
++    queue(n)
++    n._quiet_gate_enter()
++    advance(queue_gated, 0.5)
++    advance(queue_gated, 0.5)
++    assert not n._quiet_hold
++
++
++def test_hold_keepalive_round_trip_every_30s(fleet, monkeypatch):
++    monkeypatch.setattr(dev, 'BLE_HOLD_KEEPALIVE', 30.0)
++    n = fleet.node
++    queue(n)
++    n._quiet_gate_enter()
++    for _ in range(25):            # 125 s
++        advance(fleet, 5)
++        queue(n)
++    assert n.sphero.check_link.call_count == 4
++    n.sphero.check_link.side_effect = RuntimeError('timeout')
++    advance(fleet, 5)
++    advance(fleet, 30)             # a failed keepalive is only logged
++    assert n._quiet_hold
++    assert 'hold keepalive failed' in n.get_logger().warning.call_args.args[0]
++
++
++def test_malformed_release_ignored(fleet):
++    n = fleet.node
++    n._quiet_gate_enter()
++    for bad in ('nope', '{}', '{"spawn_ids": "*"}'):
++        n._on_fleet_release(String(data=bad))
++    assert n._fleet_hold
+diff --git a/src/sphero_worker_agent/README.md b/src/sphero_worker_agent/README.md
+index 48fa3ac..71c3af2 100644
+--- a/src/sphero_worker_agent/README.md
++++ b/src/sphero_worker_agent/README.md
+@@ -17,7 +17,7 @@ All requests require `Authorization: Bearer <WORKER_AGENT_TOKEN>`.
+ 
+ | Method | Path            | Body                                         | Description                          |
+ |--------|-----------------|----------------------------------------------|--------------------------------------|
+-| POST   | `/spawn`        | `{name, port, external_localization?}`       | Spawn a Sphero tree. 200 / 409.      |
++| POST   | `/spawn`        | `{name, port, external_localization?, fleet_hold?}` | Spawn a Sphero tree. 200 / 409.      |
+ | DELETE | `/spawn/<name>` | -                                            | Tear down a Sphero tree. 200 / 404.  |
+ | GET    | `/status`       | -                                            | Running Spheros + liveness.          |
+ | GET    | `/health`       | -                                            | Liveness check (`{"status":"ok"}`).  |
+@@ -48,6 +48,49 @@ unconnected ones show up.
+ - `WORKER_AGENT_LAUNCH_CMD` - optional launch-command override (testing only).
+   When unset the agent uses the real
+   `ros2 run sphero_instance_controller sphero_instance_websocket_server.py`.
++- `WORKER_CONNECT_QUEUE` - `1` (default) runs the connect-queue ROS node (below);
++  `0` keeps the agent Flask-only.
++- `WORKER_CONNECT_ENTRY_TIMEOUT` / `WORKER_CONNECT_FIRST_BEACON` /
++  `WORKER_CONNECT_BEACON_STALE` - queue entry limits in seconds (150 / 60 / 10).
++
++## BLE connect queue
++
++The agent publishes the robots it has spawned that have not finished their
++initial BLE connect on `/worker/<host_token>/connect_queue` (`std_msgs/String`
++JSON, reliable + transient_local, depth 1; `rpi4-node01` -> `rpi4_node01`):
++
++```json
++{"host": "rpi4-node01", "seq": 17, "stamp": 1763335130.2,
++ "pending": [{"name": "SB-1E2D", "spawn_id": "6f1c...", "since": 1763335120.4,
++              "stage": "spawned"}]}
++```
++
++A robot is listed at spawn (before `Popen`) and removed when its `/status`
++reports `connected`/`disconnected`, on any `device_error`, on teardown or
++process exit, when its `initializing`/`connecting` beacon goes silent for 10 s,
++if no beacon arrives within 60 s, or after 150 s. Each spawn gets a
++`SPHERO_SPAWN_ID` (echoed as `spawn_id` on `/status`); messages from an
++earlier process of the same robot are ignored. The device controller's quiet
++gate holds connected robots while anyone else is listed. Every change is
++logged as `[connect-queue] t=<epoch> host=... add|remove|stage ...`.
++
++```bash
++ros2 topic echo --once --qos-durability transient_local --qos-reliability reliable \
++  /worker/rpi4_node01/connect_queue
++```
++
++### Fleet hold
++
++`POST /spawn {..., "fleet_hold": true}` spawns the robot with
++`SPHERO_BLE_FLEET_HOLD=1` (otherwise `0`). After its initial connect it holds
++(reporting `connected`, `holding: true`) until `/fleet/ble_release`
++(`std_msgs/String` JSON, reliable + transient_local, depth 1)
++`{"seq", "stamp", "spawn_ids", "reason"}` lists its `spawn_id`. A
++`"spawn_ids": ["*"]` releases every held robot that connected no more than
++`SPHERO_BLE_FLEET_RELEASE_SKEW` (2 s) after the release's `stamp`; an older
++latched `*` is ignored. Safety cap `SPHERO_BLE_FLEET_HOLD_MAX` (900 s). While
++holding, a battery-voltage read every `SPHERO_BLE_HOLD_KEEPALIVE` s (30) keeps
++the robot awake.
+ 
+ ## Run
+ 
+diff --git a/src/sphero_worker_agent/package.xml b/src/sphero_worker_agent/package.xml
+index dc611d8..2ef8671 100644
+--- a/src/sphero_worker_agent/package.xml
++++ b/src/sphero_worker_agent/package.xml
+@@ -8,6 +8,7 @@
+   <license>TODO: License declaration</license>
+ 
+   <depend>rclpy</depend>
++  <exec_depend>std_msgs</exec_depend>
+   <exec_depend>sphero_instance_controller</exec_depend>
+   <exec_depend>python3-flask</exec_depend>
+ 
+diff --git a/src/sphero_worker_agent/sphero_worker_agent/agent.py b/src/sphero_worker_agent/sphero_worker_agent/agent.py
+index cf5df4b..4e8f581 100644
+--- a/src/sphero_worker_agent/sphero_worker_agent/agent.py
++++ b/src/sphero_worker_agent/sphero_worker_agent/agent.py
+@@ -7,7 +7,7 @@ Exposes a tiny bearer-token-authenticated HTTP API so the coordinator
+ (multirobot_webserver on rpi5-main) can spawn / tear down / inspect Sphero
+ instance trees on this worker:
+ 
+-    POST   /spawn          {name, port, external_localization?}
++    POST   /spawn          {name, port, external_localization?, fleet_hold?}
+     DELETE /spawn/<name>
+     GET    /status
+     GET    /health
+@@ -28,6 +28,11 @@ Configuration (env vars):
+                            /tmp/sphero_worker_agent).
+     ROS_DOMAIN_ID, RMW_IMPLEMENTATION, CYCLONEDDS_URI - injected into every
+                            spawned Sphero process (set once per Pi).
++    WORKER_CONNECT_QUEUE - 1 (default): run an rclpy node publishing this host's
++                           BLE connect queue on /worker/<host>/connect_queue
++                           (see connect_queue.py); 0: Flask only (rollback).
++    WORKER_CONNECT_ENTRY_TIMEOUT / _FIRST_BEACON / _BEACON_STALE - queue entry
++                           limits in seconds (defaults 150 / 60 / 10).
+ 
+ Run via: ros2 run sphero_worker_agent agent
+ """
+@@ -110,7 +115,11 @@ def create_app(manager: SpheroProcessManager, token: str,
+         except (TypeError, ValueError):
+             return jsonify({'error': 'port must be an integer'}), 400
+         external = bool(body.get('external_localization', False))
+-        result = manager.spawn(name, port, external_localization=external)
++        # fleet_hold: the robot stays BLE-quiet after connecting until the
++        # webserver's /fleet/ble_release names it (SPHERO_BLE_FLEET_HOLD=1).
++        fleet_hold = body.get('fleet_hold', False) is True
++        result = manager.spawn(name, port, external_localization=external,
++                               fleet_hold=fleet_hold)
+         return jsonify(result), (200 if result['success'] else 409)
+ 
+     @app.route('/spawn/<name>', methods=['DELETE'])
+@@ -122,6 +131,52 @@ def create_app(manager: SpheroProcessManager, token: str,
+     return app
+ 
+ 
++def _start_connect_queue(manager: SpheroProcessManager, host: str):
++    """
++    Start the connect-queue rclpy node on a background executor thread.
++
++    Returns (node, executor) or (None, None). Any failure leaves the agent
++    serving HTTP without a queue: device controllers then fall back to the
++    per-host flock.
++    """
++    try:
++        import rclpy
++        from rclpy.executors import SingleThreadedExecutor
++        from rclpy.signals import SignalHandlerOptions
++
++        from sphero_worker_agent.connect_queue import make_node
++
++        # Keep our own SIGTERM/SIGINT handlers (tree teardown on stop).
++        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
++        node = make_node(host, manager.is_alive)
++        executor = SingleThreadedExecutor()
++        executor.add_node(node)
++        threading.Thread(target=executor.spin, daemon=True,
++                         name='connect-queue-executor').start()
++        manager.queue_hooks = node
++        return node, executor
++    except Exception as exc:  # noqa: BLE001 - never stop serving over DDS
++        print(f'connect queue disabled: {exc!r}', flush=True)
++        try:
++            import rclpy
++            rclpy.try_shutdown()
++        except Exception:  # noqa: BLE001
++            pass
++        return None, None
++
++
++def _stop_connect_queue(node, executor) -> None:
++    if node is None:
++        return
++    try:
++        import rclpy
++        executor.shutdown(timeout_sec=2.0)
++        node.destroy_node()
++        rclpy.try_shutdown()
++    except Exception as exc:  # noqa: BLE001 - best-effort on exit
++        print(f'connect queue shutdown: {exc!r}', flush=True)
++
++
+ def main(argv=None):
+     """Console entry point: ros2 run sphero_worker_agent agent."""
+     token = os.environ.get('WORKER_AGENT_TOKEN', '')
+@@ -140,13 +195,25 @@ def main(argv=None):
+     # `ros2 run sphero_instance_controller ...` invocation when unset.
+     launch_override = os.environ.get('WORKER_AGENT_LAUNCH_CMD')
+     launch_cmd = launch_override.split() if launch_override else None
++    # Same resolution the device controllers use; injected into every spawn
++    # as SPHERO_WORKER_HOST so both sides name the same queue topic.
++    from sphero_instance_controller.ble_connect_queue import resolve_host
++    worker_host = resolve_host()
+     manager = SpheroProcessManager(dds_env=dds_env, log_dir=log_dir,
+-                                   launch_cmd=launch_cmd)
++                                   launch_cmd=launch_cmd,
++                                   worker_host=worker_host)
++    queue_node, executor = None, None
++    if os.environ.get('WORKER_CONNECT_QUEUE', '1').strip() != '0':
++        queue_node, executor = _start_connect_queue(manager, worker_host)
++    else:
++        print('connect queue off (WORKER_CONNECT_QUEUE=0)', flush=True)
+     app = create_app(manager, token, worker_name=socket.gethostname())
+ 
+     print(f'sphero_worker_agent listening on {host}:{port}')
+     print(f'  log dir: {log_dir}')
+     print(f'  injected DDS env: {sorted(dds_env.keys()) or "(none)"}')
++    print(f'  connect queue: {queue_node.topic if queue_node else "off"}',
++          flush=True)
+ 
+     # Run Flask's server in a daemon thread and keep the MAIN thread free to
+     # take signals. The dev server's serving loop blocks its own thread in a
+@@ -174,6 +241,7 @@ def main(argv=None):
+         stop.wait()
+     finally:
+         manager.teardown_all()
++        _stop_connect_queue(queue_node, executor)
+     return 0
+ 
+ 
+diff --git a/src/sphero_worker_agent/sphero_worker_agent/connect_queue.py b/src/sphero_worker_agent/sphero_worker_agent/connect_queue.py
+new file mode 100644
+index 0000000..a90f9a7
+--- /dev/null
++++ b/src/sphero_worker_agent/sphero_worker_agent/connect_queue.py
+@@ -0,0 +1,262 @@
++#!/usr/bin/env python3
++# -*- coding: utf-8 -*-
++"""
++Per-host BLE connect queue published by the worker agent.
++
++The agent knows a robot is coming the moment it spawns it, 15-25 s before
++that robot's device controller (slow NFS startup) can say so itself. So the
++agent owns the "still connecting" list for its host and publishes it, latched,
++on /worker/<host_token>/connect_queue (see
++sphero_instance_controller.ble_connect_queue). Connected robots on the host
++stay BLE-quiet while anyone else is listed.
++
++An entry is added at spawn (before Popen) and removed when the robot's
++/status reports 'connected' or 'disconnected', on any device_error, on
++teardown / process exit, when its pre-connect /status beacon goes silent, if
++no beacon ever arrives, or at a hard per-entry timeout. Messages carrying a
++different spawn_id (an earlier process of the same robot) are ignored.
++
++ConnectQueue holds the logic and has no rclpy dependency (unit-tested with
++fakes); ConnectQueueNode wires it to ROS. Every add / remove / stage change is
++logged with an epoch timestamp so drops can be correlated across hosts.
++"""
++
++import json
++import os
++import threading
++import time
++
++PRE_CONNECT_STATES = ('initializing', 'connecting')
++TERMINAL_STATES = ('connected', 'disconnected')
++
++
++def _env_float(name, default):
++    try:
++        return float(os.environ.get(name, default))
++    except (TypeError, ValueError):
++        return default
++
++
++ENTRY_TIMEOUT = _env_float('WORKER_CONNECT_ENTRY_TIMEOUT', 150.0)
++FIRST_BEACON = _env_float('WORKER_CONNECT_FIRST_BEACON', 60.0)
++BEACON_STALE = _env_float('WORKER_CONNECT_BEACON_STALE', 10.0)
++REFRESH_PERIOD = 5.0  # seconds: republish unchanged content (dead-agent detection)
++
++
++class ConnectQueue:
++    """Robots spawned on this host whose initial BLE connect hasn't finished."""
++
++    def __init__(self, host, publish, clock=time.monotonic, wall=time.time,
++                 entry_timeout=ENTRY_TIMEOUT, first_beacon=FIRST_BEACON,
++                 beacon_stale=BEACON_STALE, refresh=REFRESH_PERIOD, log=None):
++        """
++        Args:
++            host: this host's name (goes into the payload).
++            publish: callable(dict) that sends the payload.
++            clock / wall: monotonic clock for timeouts, epoch clock for
++                payload stamps and logs (both injectable for tests).
++        """
++        self.host = host
++        self._publish_fn = publish
++        self._clock = clock
++        self._wall = wall
++        self.entry_timeout = entry_timeout
++        self.first_beacon = first_beacon
++        self.beacon_stale = beacon_stale
++        self.refresh = refresh
++        self._log_fn = log or (lambda text: print(text, flush=True))
++        self._lock = threading.Lock()
++        self._entries = {}   # name -> dict(spawn_id, since, t0, stage, last_beacon)
++        self._seq = 0
++        self._last_publish = None
++
++    # --- mutators (each publishes on change) --------------------------------
++
++    def add(self, name, spawn_id):
++        """A robot is being spawned: list it (replaces an older entry of name)."""
++        with self._lock:
++            self._entries[name] = {
++                'spawn_id': spawn_id, 'since': self._wall(), 't0': self._clock(),
++                'stage': 'spawned', 'last_beacon': None}
++            self._log(f'add {name} spawn_id={spawn_id}')
++            self._publish_locked()
++
++    def remove(self, name, reason, spawn_id=None):
++        """Drop name (only if spawn_id matches, when given). Returns True if removed."""
++        with self._lock:
++            return self._remove_locked(name, reason, spawn_id)
++
++    def on_status(self, name, payload):
++        """A /sphero/<ns>/status payload (dict) arrived for name."""
++        state = payload.get('connection_state')
++        sid = payload.get('spawn_id')
++        with self._lock:
++            entry = self._entries.get(name)
++            if entry is None or (sid is not None and sid != entry['spawn_id']):
++                return
++            if state in TERMINAL_STATES:
++                self._remove_locked(name, f'status_{state}', None)
++            elif state in PRE_CONNECT_STATES:
++                entry['last_beacon'] = self._clock()
++                if state != entry['stage']:
++                    entry['stage'] = state
++                    self._log(f'stage {name} {state} after '
++                              f'{self._clock() - entry["t0"]:.1f} s')
++                    self._publish_locked()
++
++    def on_device_error(self, name, payload):
++        """Any device_error (toy_not_found / connect_failed / ...) ends the connect."""
++        sid = payload.get('spawn_id')
++        with self._lock:
++            entry = self._entries.get(name)
++            if entry is None or (sid is not None and sid != entry['spawn_id']):
++                return
++            self._remove_locked(name, f'device_error_{payload.get("error")}', None)
++
++    def housekeep(self, is_alive):
++        """
++        Expire dead / silent / overdue entries and do the periodic refresh.
++
++        is_alive(name) is called WITHOUT this queue's lock held (it takes the
++        process manager's lock, which is taken before ours on spawn).
++        """
++        with self._lock:
++            names = list(self._entries)
++        alive = {name: is_alive(name) for name in names}
++        with self._lock:
++            now = self._clock()
++            for name, entry in list(self._entries.items()):
++                age = now - entry['t0']
++                beacon = entry['last_beacon']
++                if not alive.get(name, True):
++                    reason = 'process_exit'
++                elif beacon is not None and now - beacon > self.beacon_stale:
++                    reason = 'beacon_stale'
++                elif beacon is None and age > self.first_beacon:
++                    reason = 'no_beacon'
++                elif age > self.entry_timeout:
++                    reason = 'timeout'
++                else:
++                    continue
++                self._remove_locked(name, reason, None)
++            if self._last_publish is None or now - self._last_publish >= self.refresh:
++                self._publish_locked()
++
++    def publish_now(self):
++        """Publish the current content (agent start)."""
++        with self._lock:
++            self._log('publish (agent start)')
++            self._publish_locked()
++
++    # --- readers -------------------------------------------------------------
++
++    def names(self):
++        with self._lock:
++            return list(self._entries)
++
++    def snapshot(self):
++        with self._lock:
++            return self._payload_locked()
++
++    # --- internals (call with self._lock held) --------------------------------
++
++    def _remove_locked(self, name, reason, spawn_id):
++        entry = self._entries.get(name)
++        if entry is None or (spawn_id is not None and spawn_id != entry['spawn_id']):
++            return False
++        del self._entries[name]
++        self._log(f'remove {name} reason={reason} after '
++                  f'{self._clock() - entry["t0"]:.1f} s (stage={entry["stage"]})')
++        self._publish_locked()
++        return True
++
++    def _payload_locked(self):
++        return {
++            'host': self.host,
++            'seq': self._seq,
++            'stamp': self._wall(),
++            'pending': [{'name': n, 'spawn_id': e['spawn_id'], 'since': e['since'],
++                         'stage': e['stage']} for n, e in self._entries.items()],
++        }
++
++    def _publish_locked(self):
++        self._seq += 1
++        self._last_publish = self._clock()
++        try:
++            self._publish_fn(self._payload_locked())
++        except Exception as exc:  # noqa: BLE001 - never break spawn on a publish
++            self._log(f'publish failed: {exc!r}')
++
++    def _log(self, text):
++        self._log_fn(f'[connect-queue] t={self._wall():.3f} host={self.host} {text} '
++                     f'pending={list(self._entries)}')
++
++
++def make_node(host, is_alive):
++    """Build the rclpy ConnectQueueNode (rclpy imported lazily)."""
++    from rclpy.node import Node
++    from std_msgs.msg import String
++
++    from sphero_instance_controller.ble_connect_queue import (
++        connect_queue_qos, connect_queue_topic, host_token)
++
++    class ConnectQueueNode(Node):
++        """ROS side: latched queue publisher + per-pending-robot subscriptions."""
++
++        def __init__(self):
++            super().__init__(f'sphero_worker_agent_{host_token(host)}')
++            self.topic = connect_queue_topic(host)
++            self._pub = self.create_publisher(String, self.topic, connect_queue_qos())
++            self.queue = ConnectQueue(host, self._send)
++            self._is_alive = is_alive
++            self._subs = {}  # name -> (status_sub, device_error_sub)
++            self.create_timer(1.0, self._tick)
++            self.queue.publish_now()
++            print(f'[connect-queue] publishing on {self.topic}', flush=True)
++
++        # Process-manager hooks (called from Flask threads).
++        def on_spawn(self, name, spawn_id):
++            self.queue.add(name, spawn_id)
++
++        def on_gone(self, name, reason, spawn_id=None):
++            self.queue.remove(name, reason, spawn_id)
++
++        def _send(self, payload):
++            self._pub.publish(String(data=json.dumps(payload)))
++
++        def _tick(self):
++            self.queue.housekeep(self._is_alive)
++            self._sync_subs()
++
++        def _sync_subs(self):
++            """Subscribe to /status + /device_error only while a robot is pending.
++
++            Runs on the executor thread, so entity creation never races spin.
++            """
++            wanted = set(self.queue.names())
++            for name in list(self._subs):
++                if name not in wanted:
++                    for sub in self._subs.pop(name):
++                        self.destroy_subscription(sub)
++            for name in wanted - set(self._subs):
++                ns = name.replace('-', '_')
++                self._subs[name] = (
++                    self.create_subscription(
++                        String, f'/sphero/{ns}/status',
++                        lambda msg, n=name: self._on_msg(n, msg, self.queue.on_status), 10),
++                    self.create_subscription(
++                        String, f'/sphero/{ns}/device_error',
++                        lambda msg, n=name: self._on_msg(n, msg, self.queue.on_device_error),
++                        10),
++                )
++
++        @staticmethod
++        def _on_msg(name, msg, handler):
++            try:
++                payload = json.loads(msg.data)
++            except (TypeError, ValueError):
++                return
++            if isinstance(payload, dict):
++                handler(name, payload)
++
++    return ConnectQueueNode()
+diff --git a/src/sphero_worker_agent/sphero_worker_agent/manager.py b/src/sphero_worker_agent/sphero_worker_agent/manager.py
+index d5397fd..9413c0d 100644
+--- a/src/sphero_worker_agent/sphero_worker_agent/manager.py
++++ b/src/sphero_worker_agent/sphero_worker_agent/manager.py
+@@ -20,6 +20,7 @@ import signal
+ import subprocess
+ import threading
+ import time
++import uuid
+ from typing import Dict, List, Optional
+ 
+ 
+@@ -32,7 +33,8 @@ class SpheroProcessManager:
+ 
+     def __init__(self, dds_env: Optional[Dict[str, str]] = None,
+                  log_dir: str = '/tmp/sphero_worker_agent',
+-                 launch_cmd: Optional[List[str]] = None):
++                 launch_cmd: Optional[List[str]] = None,
++                 queue_hooks=None, worker_host: Optional[str] = None):
+         """
+         Args:
+             dds_env: CycloneDDS env vars injected into every spawned process
+@@ -40,6 +42,11 @@ class SpheroProcessManager:
+                 configured once; spawned children inherit these.
+             log_dir: Directory for per-Sphero stdout/stderr log files.
+             launch_cmd: Base `ros2 run` invocation; overridable for testing.
++            queue_hooks: Optional connect-queue hooks with on_spawn(name,
++                spawn_id) (called BEFORE Popen) and on_gone(name, reason,
++                spawn_id) (Popen failure / reap). None = no queue (old behaviour).
++            worker_host: Injected as SPHERO_WORKER_HOST so the device
++                controller subscribes to this host's connect queue.
+         """
+         self.dds_env = dict(dds_env or {})
+         self.log_dir = log_dir
+@@ -51,14 +58,18 @@ class SpheroProcessManager:
+         # name -> {process, port, external_localization, started_at, log_file}
+         self._spheros: Dict[str, Dict] = {}
+         self._lock = threading.Lock()
++        self.queue_hooks = queue_hooks
++        self.worker_host = worker_host
+ 
+-    def _build_env(self) -> Dict[str, str]:
++    def _build_env(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+         env = os.environ.copy()
+         env.update(self.dds_env)
++        env.update(extra or {})
+         return env
+ 
+     def spawn(self, name: str, port: int,
+-              external_localization: bool = False) -> Dict:
++              external_localization: bool = False,
++              fleet_hold: bool = False) -> Dict:
+         """
+         Spawn the Sphero instance tree for `name`.
+ 
+@@ -80,6 +91,18 @@ class SpheroProcessManager:
+ 
+             log_path = os.path.join(self.log_dir, f'{name}.log')
+             log_file = open(log_path, 'ab', buffering=0)
++            # Identifies this process generation of `name` on /status, so the
++            # connect queue ignores messages from an earlier process.
++            spawn_id = uuid.uuid4().hex
++            extra_env = {'SPHERO_SPAWN_ID': spawn_id}
++            if self.worker_host:
++                extra_env['SPHERO_WORKER_HOST'] = self.worker_host
++            # Always set (1/0) so a value in the agent's own env can't leak
++            # into a spawn: absent/false in the request = no fleet hold.
++            extra_env['SPHERO_BLE_FLEET_HOLD'] = '1' if fleet_hold else '0'
++            # Listed before Popen: neighbours hold from this moment, not from
++            # the controller's main() 15-25 s later.
++            self._hook('on_spawn', name, spawn_id)
+             try:
+                 # New process group so we can killpg the whole tree on teardown,
+                 # same pattern the websocket server uses for its controllers.
+@@ -87,11 +110,12 @@ class SpheroProcessManager:
+                     cmd,
+                     stdout=log_file,
+                     stderr=subprocess.STDOUT,
+-                    env=self._build_env(),
++                    env=self._build_env(extra_env),
+                     preexec_fn=os.setpgrp,
+                 )
+             except Exception as exc:  # noqa: BLE001 - report any spawn failure
+                 log_file.close()
++                self._hook('on_gone', name, 'spawn_failed', spawn_id)
+                 return {
+                     'success': False,
+                     'message': f'spawn failed: {exc}',
+@@ -105,13 +129,15 @@ class SpheroProcessManager:
+                 'started_at': time.time(),
+                 'log_file': log_file,
+                 'log_path': log_path,
++                'spawn_id': spawn_id,
++                'fleet_hold': fleet_hold,
+             }
+ 
+         # Brief startup confirmation (outside the lock so spawns don't serialize
+         # on the sleep), matching add_sphero's 2s poll.
+         time.sleep(2)
+         if not self._is_alive(name):
+-            self._reap(name)
++            self._reap(name, 'exited_during_startup')
+             return {
+                 'success': False,
+                 'message': f'{name} process exited during startup '
+@@ -146,7 +172,7 @@ class SpheroProcessManager:
+                     process.kill()
+                 process.wait()
+         finally:
+-            self._reap(name)
++            self._reap(name, 'teardown')
+         return {'success': True, 'message': f'{name} stopped'}
+ 
+     def teardown_all(self) -> None:
+@@ -162,8 +188,22 @@ class SpheroProcessManager:
+                 'count': len(self._spheros),
+             }
+ 
++    def is_alive(self, name: str) -> bool:
++        """Thread-safe liveness of `name`'s root process (False if unknown)."""
++        with self._lock:
++            return self._is_alive(name)
++
+     # --- internal helpers -------------------------------------------------
+ 
++    def _hook(self, method: str, *args) -> None:
++        """Call a connect-queue hook; a failing hook never breaks spawn/teardown."""
++        if self.queue_hooks is None:
++            return
++        try:
++            getattr(self.queue_hooks, method)(*args)
++        except Exception as exc:  # noqa: BLE001 - best-effort queue update
++            print(f'connect-queue hook {method} failed: {exc!r}', flush=True)
++
+     def _is_alive(self, name: str) -> bool:
+         entry = self._spheros.get(name)
+         return entry is not None and entry['process'].poll() is None
+@@ -178,12 +218,15 @@ class SpheroProcessManager:
+             'external_localization': entry['external_localization'],
+             'started_at': entry['started_at'],
+             'alive': entry['process'].poll() is None,
++            'fleet_hold': entry.get('fleet_hold', False),
+             'log_path': entry['log_path'],
+         }
+ 
+-    def _reap(self, name: str) -> None:
++    def _reap(self, name: str, reason: str = 'reaped') -> None:
+         with self._lock:
+             entry = self._spheros.pop(name, None)
++        self._hook('on_gone', name, reason,
++                   entry.get('spawn_id') if entry is not None else None)
+         if entry is not None:
+             try:
+                 entry['log_file'].close()
+diff --git a/src/sphero_worker_agent/systemd/sphero-worker-agent.service b/src/sphero_worker_agent/systemd/sphero-worker-agent.service
+index b2900eb..6ba9cb2 100644
+--- a/src/sphero_worker_agent/systemd/sphero-worker-agent.service
++++ b/src/sphero_worker_agent/systemd/sphero-worker-agent.service
+@@ -28,11 +28,32 @@ Environment=CYCLONEDDS_URI=file:///<WORKSPACE>/cyclonedds-<LAN_NIC>.xml
+ 
+ # --- BLE quiet gate (sphero_instance_device_controller_node) ---
+ # Connected robots stay BLE-quiet while another robot on this Pi is still
+-# connecting. Defaults shown; set SPHERO_BLE_QUIET_GATE=0 to disable (rollback).
++# connecting. "Still connecting" = this agent's /worker/<host>/connect_queue
++# (robots listed at spawn), falling back to the per-host flock when no queue is
++# heard. Defaults shown. Rollbacks:
++#   SPHERO_BLE_GATE_SOURCE=flock + MAX_HOLD=60 + SETTLE=3  -> previous gate
++#   SPHERO_BLE_QUIET_GATE=0                                 -> no gate
++#   SPHERO_BLE_PRECONNECT_STATUS=0  -> no 'initializing'/'connecting' on /status
++#                                      (needed while the webserver predates them)
++#   WORKER_CONNECT_QUEUE=0          -> agent runs Flask only, no ROS node
+ #Environment=SPHERO_BLE_QUIET_GATE=1
+-#Environment=SPHERO_BLE_QUIET_MAX_HOLD=60
+-#Environment=SPHERO_BLE_QUIET_SETTLE=3
++#Environment=SPHERO_BLE_GATE_SOURCE=auto
++#Environment=SPHERO_BLE_QUIET_MAX_HOLD=120
++#Environment=SPHERO_BLE_QUIET_SETTLE=1
++#Environment=SPHERO_BLE_QUEUE_WAIT=5
++#Environment=SPHERO_BLE_QUEUE_STALE=15
++#Environment=SPHERO_BLE_PRECONNECT_STATUS=1
+ #Environment=SPHERO_BLE_PENDING_LOCK=/tmp/sphero_ble_pending.lock
++# Fleet hold: set per spawn by POST /spawn {"fleet_hold": true} (the agent
++# injects SPHERO_BLE_FLEET_HOLD=1/0; don't set it here). Robots then hold until
++# /fleet/ble_release names their spawn_id. Tunables:
++#Environment=SPHERO_BLE_FLEET_HOLD_MAX=900
++#Environment=SPHERO_BLE_FLEET_RELEASE_SKEW=2
++#Environment=SPHERO_BLE_HOLD_KEEPALIVE=30
++#Environment=WORKER_CONNECT_QUEUE=1
++#Environment=WORKER_CONNECT_ENTRY_TIMEOUT=150
++#Environment=WORKER_CONNECT_FIRST_BEACON=60
++#Environment=WORKER_CONNECT_BEACON_STALE=10
+ 
+ # --- agent config ---
+ Environment=WORKER_AGENT_TOKEN=<SHARED_TOKEN>
+diff --git a/src/sphero_worker_agent/test/test_agent_ros.py b/src/sphero_worker_agent/test/test_agent_ros.py
+new file mode 100644
+index 0000000..ce3d283
+--- /dev/null
++++ b/src/sphero_worker_agent/test/test_agent_ros.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python3
++# -*- coding: utf-8 -*-
++"""
++In-process ROS test of the connect-queue node: a late-joining transient_local
++subscriber gets the latest queue, and a /status 'connected' removes the robot.
++"""
++
++import json
++import threading
++import time
++
++import pytest
++
++rclpy = pytest.importorskip('rclpy')
++from rclpy.executors import SingleThreadedExecutor  # noqa: E402,I100,I201
++from sphero_instance_controller.ble_connect_queue import (  # noqa: E402,I100,I201
++    connect_queue_qos, connect_queue_topic)
++from sphero_worker_agent.connect_queue import make_node  # noqa: E402,I100,I201
++from std_msgs.msg import String  # noqa: E402,I100,I201
++
++
++def _wait(pred, timeout=10.0):
++    end = time.monotonic() + timeout
++    while time.monotonic() < end:
++        if pred():
++            return True
++        time.sleep(0.05)
++    return False
++
++
++def test_late_joiner_gets_queue_and_connected_removes():
++    host = f'test-host-{int(time.time() * 1000) % 100000}'
++    ctx = rclpy.Context()
++    rclpy.init(context=ctx)
++    executor = SingleThreadedExecutor(context=ctx)
++    try:
++        # make_node uses the default context, so give it ours via a shim.
++        from rclpy.node import Node
++        orig_init = Node.__init__
++
++        def init_with_ctx(self, *a, **k):
++            k.setdefault('context', ctx)
++            orig_init(self, *a, **k)
++        Node.__init__ = init_with_ctx
++        try:
++            agent = make_node(host, lambda name: True)
++            agent.on_spawn('SB-ROS', 'sid1')
++            listener = rclpy.create_node('queue_listener', context=ctx)
++        finally:
++            Node.__init__ = orig_init
++        got = []
++        listener.create_subscription(
++            String, connect_queue_topic(host),
++            lambda m: got.append(json.loads(m.data)), connect_queue_qos())
++        status_pub = listener.create_publisher(String, '/sphero/SB_ROS/status', 10)
++        executor.add_node(agent)
++        executor.add_node(listener)
++        threading.Thread(target=executor.spin, daemon=True).start()
++
++        assert _wait(lambda: got and [p['name'] for p in got[-1]['pending']] == ['SB-ROS'])
++        # The agent subscribes to the robot's /status on its next tick.
++        assert _wait(lambda: status_pub.get_subscription_count() > 0)
++        status_pub.publish(String(data=json.dumps(
++            {'connection_state': 'connected', 'spawn_id': 'sid1'})))
++        assert _wait(lambda: got[-1]['pending'] == [])
++    finally:
++        executor.shutdown(timeout_sec=2.0)
++        rclpy.try_shutdown(context=ctx)
+diff --git a/src/sphero_worker_agent/test/test_connect_queue.py b/src/sphero_worker_agent/test/test_connect_queue.py
+new file mode 100644
+index 0000000..998a054
+--- /dev/null
++++ b/src/sphero_worker_agent/test/test_connect_queue.py
+@@ -0,0 +1,158 @@
++#!/usr/bin/env python3
++# -*- coding: utf-8 -*-
++"""Unit tests for the worker agent's ConnectQueue (no rclpy, fake clocks)."""
++
++import types
++
++import pytest
++
++from sphero_worker_agent.connect_queue import ConnectQueue
++
++
++@pytest.fixture
++def q():
++    clock = [100.0]
++    sent, lines = [], []
++    queue = ConnectQueue('rpi4-node01', sent.append, clock=lambda: clock[0],
++                         wall=lambda: 1763000000.0 + clock[0],
++                         entry_timeout=150, first_beacon=60, beacon_stale=10,
++                         refresh=5, log=lines.append)
++    return types.SimpleNamespace(q=queue, clock=clock, sent=sent, lines=lines)
++
++
++def names(payload):
++    return [p['name'] for p in payload['pending']]
++
++
++def status(state, spawn_id=None):
++    d = {'connection_state': state}
++    if spawn_id is not None:
++        d['spawn_id'] = spawn_id
++    return d
++
++
++def test_add_publishes_spawned_entry_and_logs_epoch(q):
++    q.q.add('SB-A', 'id1')
++    p = q.sent[-1]
++    assert p['host'] == 'rpi4-node01' and p['seq'] == 1
++    assert p['pending'] == [{'name': 'SB-A', 'spawn_id': 'id1',
++                             'since': 1763000100.0, 'stage': 'spawned'}]
++    assert q.lines[-1].startswith('[connect-queue] t=1763000100.000 host=rpi4-node01 add SB-A')
++
++
++@pytest.mark.parametrize('state', ['connected', 'disconnected'])
++def test_terminal_status_with_matching_id_removes(q, state):
++    q.q.add('SB-A', 'id1')
++    q.q.on_status('SB-A', status(state, 'id1'))
++    assert names(q.sent[-1]) == []
++    assert f'remove SB-A reason=status_{state}' in q.lines[-1]
++
++
++def test_status_from_other_spawn_is_ignored_legacy_accepted(q):
++    q.q.add('SB-A', 'id1')
++    q.q.on_status('SB-A', status('connected', 'old'))
++    assert names(q.sent[-1]) == ['SB-A']
++    q.q.on_status('SB-A', status('connected'))  # no spawn_id: legacy controller
++    assert names(q.sent[-1]) == []
++
++
++def test_unknown_robot_ignored(q):
++    q.q.on_status('SB-X', status('connected'))
++    q.q.on_device_error('SB-X', {'error': 'toy_not_found'})
++    assert q.sent == []
++
++
++def test_stage_changes_publish_once(q):
++    q.q.add('SB-A', 'id1')
++    n = len(q.sent)
++    q.q.on_status('SB-A', status('initializing', 'id1'))
++    q.q.on_status('SB-A', status('initializing', 'id1'))
++    q.q.on_status('SB-A', status('connecting', 'id1'))
++    q.q.on_status('SB-A', status('connecting', 'id1'))
++    assert len(q.sent) == n + 2
++    assert q.sent[-1]['pending'][0]['stage'] == 'connecting'
++    assert 'stage SB-A connecting' in q.lines[-1]
++
++
++def test_device_error_removes(q):
++    q.q.add('SB-A', 'id1')
++    q.q.on_device_error('SB-A', {'error': 'toy_not_found', 'spawn_id': 'id1'})
++    assert names(q.sent[-1]) == []
++    assert 'reason=device_error_toy_not_found' in q.lines[-1]
++
++
++def test_housekeep_process_exit(q):
++    q.q.add('SB-A', 'id1')
++    q.q.add('SB-B', 'id2')
++    q.q.housekeep(lambda name: name != 'SB-A')
++    assert names(q.sent[-1]) == ['SB-B']
++    assert 'reason=process_exit' in q.lines[-1]
++
++
++def test_housekeep_beacon_stale(q):
++    q.q.add('SB-A', 'id1')
++    q.q.on_status('SB-A', status('connecting', 'id1'))
++    q.clock[0] += 10
++    q.q.housekeep(lambda n: True)
++    assert names(q.sent[-1]) == ['SB-A']
++    q.clock[0] += 0.5
++    q.q.housekeep(lambda n: True)
++    assert names(q.sent[-1]) == []
++    assert 'reason=beacon_stale' in q.lines[-1]
++
++
++def test_housekeep_no_beacon_and_hard_timeout(q):
++    q.q.add('SB-SILENT', 'id1')
++    q.q.add('SB-SLOW', 'id2')
++    for t in range(0, 150, 5):  # SB-SLOW keeps beaconing
++        q.clock[0] = 100.0 + t
++        q.q.on_status('SB-SLOW', status('connecting', 'id2'))
++        q.q.housekeep(lambda n: True)
++        if t == 65:  # first tick past FIRST_BEACON (60 s)
++            assert names(q.sent[-1]) == ['SB-SLOW']
++    assert any('remove SB-SILENT reason=no_beacon' in x for x in q.lines)
++    q.clock[0] = 100.0 + 150.5
++    q.q.on_status('SB-SLOW', status('connecting', 'id2'))
++    q.q.housekeep(lambda n: True)
++    assert names(q.sent[-1]) == []
++    assert 'remove SB-SLOW reason=timeout' in q.lines[-1]
++
++
++def test_housekeep_refreshes_every_5s(q):
++    q.q.publish_now()
++    n = len(q.sent)
++    q.clock[0] += 4
++    q.q.housekeep(lambda n: True)
++    assert len(q.sent) == n
++    q.clock[0] += 1
++    q.q.housekeep(lambda n: True)
++    assert len(q.sent) == n + 1 and q.sent[-1]['seq'] == n + 1
++
++
++def test_respawn_ignores_late_messages_from_old_process(q):
++    q.q.add('SB-A', 'id1')
++    q.q.remove('SB-A', 'teardown', 'id1')
++    q.q.add('SB-A', 'id2')
++    q.q.on_status('SB-A', status('disconnected', 'id1'))
++    q.q.on_device_error('SB-A', {'error': 'ble_lost', 'spawn_id': 'id1'})
++    assert names(q.sent[-1]) == ['SB-A']
++    assert not q.q.remove('SB-A', 'teardown', 'id1')  # stale reap
++    assert q.q.remove('SB-A', 'teardown', 'id2')
++
++
++def test_housekeep_calls_is_alive_without_holding_lock(q):
++    q.q.add('SB-A', 'id1')
++
++    def is_alive(name):
++        q.q.add('SB-B', 'id2')  # would deadlock if the queue lock were held
++        return True
++    q.q.housekeep(is_alive)
++    assert set(names(q.sent[-1])) == {'SB-A', 'SB-B'}
++
++
++def test_publish_failure_is_logged_not_raised(q):
++    def boom(_payload):
++        raise RuntimeError('no context')
++    queue = ConnectQueue('h', boom, log=q.lines.append)
++    queue.add('SB-A', 'id1')
++    assert 'publish failed' in q.lines[-1]
+diff --git a/src/sphero_worker_agent/test/test_manager.py b/src/sphero_worker_agent/test/test_manager.py
+index ded7772..f6cf0c7 100644
+--- a/src/sphero_worker_agent/test/test_manager.py
++++ b/src/sphero_worker_agent/test/test_manager.py
+@@ -92,3 +92,166 @@ def test_log_file_created(tmp_path):
+     mgr.spawn('SB-LOG', port=5002)
+     assert (log_dir / 'SB-LOG.log').exists()
+     mgr.teardown('SB-LOG')
++
++
++# ----- connect-queue hooks -----
++
++class RecordingHooks:
++    """Records hook calls; on_spawn notes whether the child already exists."""
++
++    def __init__(self, pidfile=None):
++        self.calls = []
++        self.pidfile = pidfile
++
++    def on_spawn(self, name, spawn_id):
++        started = self.pidfile.exists() if self.pidfile else None
++        self.calls.append(('spawn', name, spawn_id, started))
++
++    def on_gone(self, name, reason, spawn_id=None):
++        self.calls.append(('gone', name, reason, spawn_id))
++
++
++def _env_dump_cmd(tmp_path, out):
++    """A child that writes its env as JSON, then sleeps."""
++    script = tmp_path / 'env_dump.py'
++    script.write_text(
++        'import json, os, time\n'
++        f'open({str(out)!r}, "w").write(json.dumps(dict(os.environ)))\n'
++        'time.sleep(300)\n')
++    return [sys.executable, str(script)]
++
++
++def test_on_spawn_runs_before_popen_and_gone_on_teardown(tmp_path):
++    pidfile = tmp_path / 'gc.pid'
++    hooks = RecordingHooks(pidfile)
++    mgr = SpheroProcessManager(log_dir=str(tmp_path / 'logs'),
++                               launch_cmd=_fake_cmd(tmp_path, pidfile),
++                               queue_hooks=hooks)
++    assert mgr.spawn('SB-Q', port=5003)['success']
++    kind, name, spawn_id, started = hooks.calls[0]
++    assert (kind, name, started) == ('spawn', 'SB-Q', False)
++    assert mgr.is_alive('SB-Q')
++    mgr.teardown('SB-Q')
++    assert hooks.calls[-1] == ('gone', 'SB-Q', 'teardown', spawn_id)
++    assert not mgr.is_alive('SB-Q')
++
++
++def test_spawn_env_carries_host_and_spawn_id(tmp_path):
++    import json
++    out = tmp_path / 'env.json'
++    hooks = RecordingHooks()
++    mgr = SpheroProcessManager(dds_env={'ROS_DOMAIN_ID': '7'},
++                               log_dir=str(tmp_path / 'logs'),
++                               launch_cmd=_env_dump_cmd(tmp_path, out),
++                               queue_hooks=hooks, worker_host='rpi4-node09')
++    assert mgr.spawn('SB-ENV', port=5004)['success']
++    for _ in range(50):
++        if out.exists() and out.read_text():
++            break
++        time.sleep(0.1)
++    env = json.loads(out.read_text())
++    assert env['SPHERO_WORKER_HOST'] == 'rpi4-node09'
++    assert env['SPHERO_SPAWN_ID'] == hooks.calls[0][2]
++    assert env['ROS_DOMAIN_ID'] == '7'
++    mgr.teardown('SB-ENV')
++
++
++def test_respawn_gets_a_new_spawn_id(tmp_path):
++    hooks = RecordingHooks()
++    mgr = SpheroProcessManager(log_dir=str(tmp_path / 'logs'),
++                               launch_cmd=_fake_cmd(tmp_path, tmp_path / 'r.pid'),
++                               queue_hooks=hooks)
++    mgr.spawn('SB-R', port=5005)
++    mgr.teardown('SB-R')
++    mgr.spawn('SB-R', port=5005)
++    mgr.teardown('SB-R')
++    ids = [c[2] for c in hooks.calls if c[0] == 'spawn']
++    assert len(ids) == 2 and ids[0] != ids[1]
++
++
++def test_gone_when_child_exits_during_startup(tmp_path):
++    hooks = RecordingHooks()
++    mgr = SpheroProcessManager(log_dir=str(tmp_path / 'logs'),
++                               launch_cmd=[sys.executable, '-c', 'import sys; sys.exit(1)'],
++                               queue_hooks=hooks)
++    assert not mgr.spawn('SB-DEAD', port=5006)['success']
++    assert hooks.calls[-1][:3] == ('gone', 'SB-DEAD', 'exited_during_startup')
++
++
++def test_gone_when_popen_fails(tmp_path):
++    hooks = RecordingHooks()
++    mgr = SpheroProcessManager(log_dir=str(tmp_path / 'logs'),
++                               launch_cmd=[str(tmp_path / 'no-such-binary')],
++                               queue_hooks=hooks)
++    assert not mgr.spawn('SB-BAD', port=5007)['success']
++    spawn_id = hooks.calls[0][2]
++    assert hooks.calls[-1] == ('gone', 'SB-BAD', 'spawn_failed', spawn_id)
++
++
++def test_failing_hook_never_breaks_spawn(tmp_path):
++    class Broken:
++
++        def on_spawn(self, *a):
++            raise RuntimeError('dds down')
++
++        def on_gone(self, *a):
++            raise RuntimeError('dds down')
++
++    mgr = SpheroProcessManager(log_dir=str(tmp_path / 'logs'),
++                               launch_cmd=_fake_cmd(tmp_path, tmp_path / 'b.pid'),
++                               queue_hooks=Broken())
++    assert mgr.spawn('SB-B', port=5008)['success']
++    assert mgr.teardown('SB-B')['success']
++
++
++# ----- fleet hold passthrough -----
++
++def _spawn_env(tmp_path, **spawn_kwargs):
++    import json
++    out = tmp_path / 'env.json'
++    mgr = SpheroProcessManager(log_dir=str(tmp_path / 'logs'),
++                               launch_cmd=_env_dump_cmd(tmp_path, out))
++    assert mgr.spawn('SB-FH', port=5009, **spawn_kwargs)['success']
++    for _ in range(50):
++        if out.exists() and out.read_text():
++            break
++        time.sleep(0.1)
++    info = mgr.status()['spheros'][0]
++    mgr.teardown('SB-FH')
++    return json.loads(out.read_text()), info
++
++
++def test_fleet_hold_flag_reaches_spawn_env(tmp_path):
++    env, info = _spawn_env(tmp_path, fleet_hold=True)
++    assert env['SPHERO_BLE_FLEET_HOLD'] == '1'
++    assert info['fleet_hold'] is True
++
++
++def test_no_fleet_hold_is_explicitly_off(tmp_path, monkeypatch):
++    # Even if the agent's own env carries the flag, a plain spawn is off.
++    monkeypatch.setenv('SPHERO_BLE_FLEET_HOLD', '1')
++    env, info = _spawn_env(tmp_path)
++    assert env['SPHERO_BLE_FLEET_HOLD'] == '0'
++    assert info['fleet_hold'] is False
++
++
++def test_spawn_route_passes_fleet_hold():
++    from sphero_worker_agent.agent import create_app
++
++    class FakeManager:
++        def __init__(self):
++            self.calls = []
++
++        def spawn(self, name, port, external_localization=False, fleet_hold=False):
++            self.calls.append((name, port, external_localization, fleet_hold))
++            return {'success': True, 'message': 'ok', 'sphero': None}
++
++    mgr = FakeManager()
++    client = create_app(mgr, 'tok', worker_name='w').test_client()
++    auth = {'Authorization': 'Bearer tok'}
++    for body, expect in (({'fleet_hold': True}, True), ({'fleet_hold': False}, False),
++                         ({}, False), ({'fleet_hold': 'yes'}, False)):
++        res = client.post('/spawn', json={'name': 'SB-A', 'port': 5000, **body},
++                          headers=auth)
++        assert res.status_code == 200
++        assert mgr.calls[-1][3] is expect

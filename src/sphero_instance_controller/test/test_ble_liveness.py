@@ -14,7 +14,6 @@ which deadlocks the forked workers of the later ament_flake8 test.)
 """
 from contextlib import contextmanager
 import json
-import sys
 import time
 import types
 from unittest.mock import MagicMock
@@ -22,17 +21,6 @@ from unittest.mock import MagicMock
 import pytest
 
 pytest.importorskip('rclpy')
-
-# conftest puts the src package first on sys.path, which has no generated msg
-# module; stub it so the node module imports without a colcon build. Any real
-# ROS type works as the placeholder: these tests never publish it.
-try:
-    import sphero_instance_controller.msg  # noqa: F401
-except ImportError:
-    from std_msgs.msg import String as _Placeholder
-    _msg = types.ModuleType('sphero_instance_controller.msg')
-    _msg.SpheroSensor = _Placeholder
-    sys.modules['sphero_instance_controller.msg'] = _msg
 
 from sphero_instance_controller import sphero_instance_device_controller_node as dev  # noqa: E402
 from sphero_instance_controller.core.sphero import sphero as sphero_mod  # noqa: E402
@@ -56,7 +44,7 @@ def node(monkeypatch):
     n.topic_prefix = 'sphero/SB_TEST'
     n.sphero = Sphero(MagicMock(), MagicMock(), 'SB-TEST')
     n.sphero.check_link = MagicMock()
-    for pub in ('status_pub', 'state_pub', 'sensor_pub', 'battery_pub'):
+    for pub in ('status_pub', 'battery_pub'):
         setattr(n, pub, MagicMock())
     n._ble_fail_streak = 0
     n.ble_link_down = False
@@ -150,28 +138,6 @@ def test_transient_error_resets_streak(node):
     node._ble_liveness_probe()
     assert node._ble_fail_streak == 0
     assert not node.ble_link_down
-
-
-def test_sensors_published_while_connected(node):
-    node.sphero.robot.is_connected = True
-    node.sphero.update_sensors = MagicMock()
-    node.sphero.get_state_dict = MagicMock(return_value={})
-    node.sphero.get_sensor_msg = MagicMock(return_value=None)
-    node.publish_sensors()
-    node.state_pub.publish.assert_called_once()
-
-
-def test_sensors_suppressed_when_link_down(node):
-    node.ble_link_down = True
-    node.publish_sensors()
-    node.state_pub.publish.assert_not_called()
-    node.sensor_pub.publish.assert_not_called()
-
-
-def test_sensors_suppressed_when_robot_not_connected(node):
-    node.sphero.robot.is_connected = False
-    node.publish_sensors()
-    node.state_pub.publish.assert_not_called()
 
 
 def test_heartbeat_skipped_while_down(node):
@@ -290,14 +256,6 @@ def power_calls(monkeypatch):
     monkeypatch.setattr(sphero_mod.Power, 'get_battery_voltage', staticmethod(_voltage))
     monkeypatch.setattr(sphero_mod.Power, 'get_battery_percentage', staticmethod(_percentage))
     return calls
-
-
-def test_publish_sensors_makes_no_battery_round_trips(node, power_calls):
-    node.sphero.robot.is_connected = True
-    for _ in range(50):
-        node.publish_sensors()
-    assert node.sphero.api.get_orientation.call_count == 50  # cache reads ran
-    assert power_calls == {'voltage': 0, 'percentage': 0}
 
 
 def test_each_heartbeat_reads_battery_once(node, power_calls):
@@ -476,28 +434,6 @@ def test_stream_reapplied_on_rebind(node):
     toy = _streaming_toy(BOLT)
     node.rebind_connection(toy, MagicMock())
     assert toy.set_sensor_streaming_mask.call_args.args == (500, 0, _mask(BOLT, 'attitude'))
-
-
-def test_publish_sensors_with_only_attitude_fresh(node, monkeypatch):
-    """EduAPI getters return None for sensors not in the stream."""
-    fields = {}
-    monkeypatch.setattr(sys.modules['sphero_instance_controller.msg'], 'SpheroSensor',
-                        lambda: fields.setdefault('msg', types.SimpleNamespace()))
-    api = node.sphero.api
-    node.sphero.state.set_api(api)
-    node.sphero.robot.is_connected = True
-    api.get_orientation.return_value = {'pitch': 1.0, 'roll': 2.0, 'yaw': 33.0}
-    for getter in ('get_acceleration', 'get_gyroscope', 'get_location', 'get_velocity'):
-        getattr(api, getter).return_value = None
-    api.get_heading.return_value = 90
-    api.get_speed.return_value = 0
-    api.get_main_led.return_value = {'red': 0, 'green': 0, 'blue': 0}
-    node.publish_sensors()
-    node.get_logger().error.assert_not_called()
-    node.state_pub.publish.assert_called_once()
-    msg = node.sensor_pub.publish.call_args.args[0]
-    assert msg.yaw == 33.0
-    assert (msg.accel_x, msg.gyro_z, msg.velocity_x, msg.x) == (0.0, 0.0, 0.0, 0.0)
 
 
 def test_reset_aim_without_locator(node):

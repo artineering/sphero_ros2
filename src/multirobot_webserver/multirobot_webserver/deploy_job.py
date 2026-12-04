@@ -30,17 +30,20 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 # A batch is stable once all its robots are 'running' and not holding for
 # this long.
-STABLE_SEC = 10.0
+STABLE_SEC = 5.0
 # Per-batch limit for reaching stable, and separately for the fleet-calm wait.
 BATCH_TIMEOUT_SEC = 180.0
 POLL_SEC = 1.0
 # Staggered fleet release: robots released per wave (fleet-wide, interleaved
 # across workers), how long to wait for a released robot's startup_complete,
-# and the gap before the next wave. One-at-a-time because a simultaneous
-# release of 16 robots (~27 BLE commands each in 4-6 s) dropped 9 of them.
-RELEASE_WAVE_SIZE = 1
+# and the gap before the next wave. A simultaneous release of 16 robots
+# (~27 BLE commands each in 4-6 s) dropped 9 of them, so this was 1 (one robot
+# at a time, ~150 s for 16). Now 4, but a wave never holds two robots from the
+# same worker (see _waves), so each Pi's radio still runs only one robot's
+# startup at a time; with 4 workers that is one wave per round of the fleet.
+RELEASE_WAVE_SIZE = 4
 RELEASE_STARTUP_TIMEOUT = 15.0
-RELEASE_GAP_SEC = 1.5
+RELEASE_GAP_SEC = 0.5
 
 # Status values that end a robot's attempt (it will not connect by waiting).
 DONE_FAIL_STATUSES = ('failed', 'disconnected', 'stopped', 'unknown')
@@ -336,6 +339,20 @@ class DeployJob:
                     out.append(queues[w].pop(0))
         return out
 
+    def _waves(self, order: List[str]) -> List[List[str]]:
+        """Pack the interleaved order into waves of up to wave_size robots
+        with at most one robot per worker; a robot whose worker is already
+        in the current wave starts the next one."""
+        waves: List[List[str]] = []
+        for n in order:
+            w = self.robots[n]['worker']
+            if (not waves or len(waves[-1]) >= self.wave_size
+                    or any(self.robots[m]['worker'] == w
+                           for m in waves[-1])):
+                waves.append([])
+            waves[-1].append(n)
+        return waves
+
     def _publish(self, names: List[str], spawn_ids: List[str], reason: str,
                  wave: Optional[int], total: Optional[int]) -> Dict:
         seq = self._release_fn(spawn_ids, reason) if self._release_fn else None
@@ -365,7 +382,7 @@ class DeployJob:
 
     def _staggered_release(self, reason: str, spawned: bool = False) -> None:
         """Release RELEASE_WAVE_SIZE robots at a time, interleaved across
-        workers. After each wave, wait for every robot in it to report
+        workers, at most one per worker per wave. After each wave, wait for every robot in it to report
         startup_complete (or drop, or RELEASE_STARTUP_TIMEOUT), then
         RELEASE_GAP_SEC, then the next wave. Drops of other robots during a
         wave are recorded against it.
@@ -386,8 +403,7 @@ class DeployJob:
                          == 'running']
             rest = [n for n, _ in cands if n not in connected]
             order = self._interleave(connected)
-            waves = [order[i:i + self.wave_size]
-                     for i in range(0, len(order), self.wave_size)]
+            waves = self._waves(order)
             self._log(f'[deploy] releasing {len(order)} robots in '
                       f'{len(waves)} wave(s) (reason={reason}): '
                       + ', '.join(f'{n}@{self.robots[n]["worker"]}'

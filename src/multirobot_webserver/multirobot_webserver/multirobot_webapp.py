@@ -33,11 +33,12 @@ from rclpy.executors import MultiThreadedExecutor
 from std_msgs.msg import String
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSHistoryPolicy
 from geometry_msgs.msg import Point, PoseStamped
-from sphero_instance_controller.msg import SpheroSensor
 from multirobot_msgs.msg import FleetRobot, FleetState
 
 from multirobot_webserver.worker_registry import WorkerRegistry
 from multirobot_webserver.deploy_job import DeployJob, plan_batches
+from multirobot_webserver.battery_sweep import (
+    BatteryCache, BatterySweep, robot_fields)
 
 # Marker pool: 16 LED-matrix markers (8 hues x {filled, ring}). Allocation
 # Worker launcher-agent HTTP client tuning. (connect, read) seconds — every
@@ -52,6 +53,10 @@ SCAN_MIN_SEC = 1.0
 SCAN_MAX_SEC = 10.0
 SCAN_CONNECT_TIMEOUT = 3
 SCAN_TIMEOUT_MARGIN = 7.0
+# Battery sweep (each worker's POST /battery): the worker waits up to 30 s for
+# its BLE lock, finds (5 s), connects (10 s + 5 s slack) and reads (3 s per
+# command), so one read is bounded well inside this.
+BATTERY_READ_TIMEOUT = (3, 75)
 # Liveness cache TTL (seconds): remote-instance status is derived from a cached
 # per-worker GET /status so per-request listing can't stall on a dead agent.
 AGENT_STATUS_TTL = 2.0
@@ -64,17 +69,16 @@ INSTANCE_HEALTH_TIMEOUT = (2, 3)
 # Grace window (seconds) after spawn during which a local instance with no BLE
 # telemetry yet reads 'connecting' rather than 'failed'. Measured from spawn, so
 # it must cover the worst-case *serialized* batch: per-host BLE connects are
-# serialized through a file lock (BLE_CONNECT_LOCK_TIMEOUT=90s) and the sensor
-# publisher -- the telemetry FleetNode honors -- is created only after a
+# serialized through a file lock (BLE_CONNECT_LOCK_TIMEOUT=90s) and the 'connected'
+# heartbeat -- the telemetry FleetNode honors -- starts only after a
 # successful connect. In a one-host batch deploy, units deep in the lock queue
 # can't begin connecting for tens of seconds, so a flat 45s falsely latched them
 # to 'failed' seconds before they connected. Widened to accommodate a realistic
 # queued batch (multiple units x up to 90s each) before declaring failure.
 INSTANCE_CONNECT_WINDOW = 180.0
 # Heartbeat freshness (seconds): a Sphero reads 'running' only if FleetNode
-# received telemetry (a /sphero/<name>/status heartbeat or a sensor message)
-# within this window. The device controller's heartbeat timer + sensor stream
-# only fire while the BLE link is live, so a stale last_seen means the link is
+# received a /sphero/<name>/status heartbeat within this window. The device
+# controller's heartbeat timer only fires while the BLE link is live, so a stale last_seen means the link is
 # down -- the real liveness signal, uniform for local AND remote instances.
 #
 # MUST stay at least ~3x the device controller's `heartbeat_rate` (5 s, declared
@@ -383,6 +387,24 @@ class TcpRelay:
             self._server = None
 
 
+def fleet_robot_status(entry: Dict, now: float) -> str:
+    """FleetRobot.status from a FleetNode roster entry: the link-state and
+    heartbeat-freshness part of SpheroInstanceManager._instance_status (no
+    process/agent checks -- FleetNode has neither)."""
+    link_state = entry.get('link_state')
+    if link_state in LINK_DOWN_STATES:
+        return link_state
+    if (link_state in PRE_CONNECT_STATES
+            and (now - entry.get('link_state_at', 0.0)) <= HEARTBEAT_FRESH_SEC):
+        return 'connecting'
+    last_seen = entry.get('last_seen', 0.0)
+    if last_seen > 0.0 and (now - last_seen) <= HEARTBEAT_FRESH_SEC:
+        return 'running'
+    if (now - entry.get('added_at', now)) <= INSTANCE_CONNECT_WINDOW:
+        return 'connecting'
+    return 'failed'
+
+
 class FleetNode(Node):
     """Publishes /sphero_fleet/robots with per-Sphero telemetry."""
 
@@ -410,10 +432,10 @@ class FleetNode(Node):
             durability=QoSDurabilityPolicy.VOLATILE,
             history=QoSHistoryPolicy.KEEP_LAST,
         )
-        # robots[name] = {'name_safe', 'status', 'added_at', 'last_seen',
+        # robots[name] = {'name_safe', 'added_at', 'last_seen',
         #                 'battery', 'x', 'y', 'heading',
         #                 'link_state', 'link_state_at', 'link_down_at',
-        #                 'worker', 'sensor_sub', 'pos_sub', 'status_sub', 'error_sub'}
+        #                 'worker', 'pos_sub', 'status_sub', 'error_sub'}
         # link_state = last explicit /status connection_state ('connected',
         # 'reconnecting', 'disconnected'), or None for a device controller that
         # never sent one (legacy -> pure heartbeat freshness). link_state_at is
@@ -434,12 +456,6 @@ class FleetNode(Node):
         with self._lock:
             if name in self.robots:
                 return
-            sub = self.create_subscription(
-                SpheroSensor,
-                f'/sphero/{name_safe}/sensors',
-                lambda msg, n=name: self._on_sensor(n, msg),
-                10,
-            )
             # Shared localization position contract: subscribe by name_safe.
             # Receives pose from the active localization publisher (the overhead
             # Kinect) — source-agnostic.
@@ -470,10 +486,9 @@ class FleetNode(Node):
             )
             self.robots[name] = {
                 'name_safe': name_safe,
-                'status': 'running',
                 'added_at': time.time(),
                 'last_seen': 0.0,
-                'battery': 0,
+                'battery': None,  # None until a heartbeat carries one
                 'x': 0.0,
                 'y': 0.0,
                 'heading': 0,
@@ -485,7 +500,6 @@ class FleetNode(Node):
                 'startup_complete': False,
                 'spawn_id': None,
                 'worker': worker,
-                'sensor_sub': sub,
                 'pos_sub': pos_sub,
                 'status_sub': status_sub,
                 'error_sub': error_sub,
@@ -496,7 +510,6 @@ class FleetNode(Node):
         with self._lock:
             entry = self.robots.pop(name, None)
         if entry is not None:
-            self.destroy_subscription(entry['sensor_sub'])
             if entry.get('pos_sub') is not None:
                 self.destroy_subscription(entry['pos_sub'])
             if entry.get('status_sub') is not None:
@@ -505,6 +518,8 @@ class FleetNode(Node):
                 self.destroy_subscription(entry['error_sub'])
             self._publish_fleet_state()
 
+    # Dead code: no callers, and FleetRobot.status is now derived by
+    # fleet_robot_status(), so a value set here is never published.
     def set_robot_status(self, name: str, status: str):
         with self._lock:
             if name in self.robots:
@@ -524,30 +539,14 @@ class FleetNode(Node):
                 f'{sorted(self.robots)})', throttle_duration_sec=10.0)
         return entry
 
-    def _on_sensor(self, name: str, msg: SpheroSensor):
-        # Pose (x/y) AND heading now come from the overhead tracker
-        # (_on_localization); /sensors supplies battery only. Its IMU yaw is
-        # robot-relative and must not overwrite the field-frame heading.
-        with self._lock:
-            entry = self._entry(name)
-            if entry is None:
-                return
-            # /sensors and /status are separate topics with no mutual ordering:
-            # a sensor sample queued before the link dropped must not make a
-            # robot that reported link-down look live again. Only a /status
-            # 'connected' clears a down state.
-            if entry.get('link_state') not in LINK_DOWN_STATES:
-                entry['last_seen'] = time.time()
-            entry['battery'] = int(msg.battery_percentage)
-
     def _on_status(self, name: str, msg: String):
         """A /status message arrived; track its connection_state.
 
         'connected' (or a legacy heartbeat without a recognised state) refreshes
-        last_seen. 'reconnecting'/'disconnected' mark the link down at once and
-        zero last_seen so freshness can't read 'running'. Battery in those
-        messages is a stale cached value, and battery comes from /sensors
-        anyway, so nothing else is read from the payload.
+        last_seen and battery (battery.percentage). 'reconnecting'/'disconnected'
+        mark the link down at once and zero last_seen so freshness can't read
+        'running'; battery in those messages is a stale cached value, so it is
+        not read.
 
         'initializing'/'connecting' (PRE_CONNECT_STATES) set link_state only:
         the process is alive but the link is not up, so last_seen is left
@@ -604,6 +603,10 @@ class FleetNode(Node):
                     entry['link_state'] = 'connected'
                     entry['link_state_at'] = now
                 entry['last_seen'] = now
+                battery = (payload.get('battery')
+                           if isinstance(payload, dict) else None)
+                if isinstance(battery, dict) and 'percentage' in battery:
+                    entry['battery'] = int(battery['percentage'])
         if pre_log is not None:
             state, worker = pre_log
             text = f'{name} link {state}'
@@ -694,13 +697,14 @@ class FleetNode(Node):
     def _publish_fleet_state(self):
         msg = FleetState()
         msg.header.stamp = self.get_clock().now().to_msg()
+        now = time.time()
         with self._lock:
             for name, entry in self.robots.items():
                 robot = FleetRobot()
                 robot.name = name
                 robot.name_safe = entry['name_safe']
-                robot.status = entry['status']
-                robot.battery_percentage = entry['battery']
+                robot.status = fleet_robot_status(entry, now)
+                robot.battery_percentage = entry['battery'] or 0
                 robot.pose = Point(x=entry['x'], y=entry['y'], z=0.0)
                 robot.heading = entry['heading']
                 robot.added_at = entry['added_at']
@@ -751,6 +755,10 @@ class SpheroInstanceManager:
         # newest last; only the last few are kept.
         self._deploy_lock = threading.Lock()
         self._deploy_jobs: Dict[str, DeployJob] = {}
+        # Scan battery sweep (one at a time) + per-robot reading cache.
+        self._battery_lock = threading.Lock()
+        self._battery_cache = BatteryCache()
+        self._battery_sweep: Optional[BatterySweep] = None
 
     def _load_worker_registry(self) -> Optional[WorkerRegistry]:
         """Load config/workers.yaml into a WorkerRegistry, or None if absent."""
@@ -1000,6 +1008,9 @@ class SpheroInstanceManager:
         (no registry assignment, no instance entry, no fleet robot) and
         returns a failure dict.
         """
+        # A deploy owns the radios: stop the scan battery sweep (the read in
+        # flight finishes under the worker's BLE lock first).
+        self.cancel_battery_sweep()
         if worker_name is not None:
             worker = self.worker_registry.get(worker_name)
             if worker is None or not worker.online or worker.free <= 0:
@@ -1584,9 +1595,9 @@ class SpheroInstanceManager:
         """
         Liveness for one instance, derived from HEARTBEAT freshness.
 
-        "Connected" truth = whether FleetNode received telemetry (a
-        /sphero/<name>/status heartbeat or a sensor message) recently -- those
-        only flow while the BLE link is live. This is uniform for local and
+        "Connected" truth = whether FleetNode received a
+        /sphero/<name>/status heartbeat recently -- those only flow while the
+        BLE link is live. This is uniform for local and
         remote (worker-agent) instances: a spawned-but-not-BLE-connected unit
         emits no heartbeat, so it never reads 'running'. The process/agent
         signals are used only to tell a still-coming-up unit
@@ -1662,12 +1673,14 @@ class SpheroInstanceManager:
 
     def _instance_detail(self, name: str, status: str) -> Dict:
         """UI extras next to status: pre-connect `stage`, quiet-gate
-        `holding` and post-release `startup_complete`. stage is
+        `holding`, post-release `startup_complete` and `battery` (%). stage is
         'initializing'/'connecting' only while status is 'connecting' on a
-        fresh pre-connect beacon, else None."""
+        fresh pre-connect beacon, else None. battery is the last heartbeat
+        value only while status is 'running', else None (not yet read)."""
         stage = None
         holding = False
         startup_complete = False
+        battery = None
         entry = (self.fleet_node.robots.get(name)
                  if self.fleet_node is not None else None)
         if entry is not None:
@@ -1678,8 +1691,10 @@ class SpheroInstanceManager:
                 stage = link_state
             holding = bool(entry.get('holding', False))
             startup_complete = bool(entry.get('startup_complete', False))
+            if status == 'running':
+                battery = entry.get('battery')
         return {'stage': stage, 'holding': holding,
-                'startup_complete': startup_complete}
+                'startup_complete': startup_complete, 'battery': battery}
 
     def workers_snapshot(self) -> Dict:
         """
@@ -1740,12 +1755,81 @@ class SpheroInstanceManager:
             out['ok'] = True
         return out
 
-    def scan_nearby(self, duration: float) -> Dict:
+    def _agent_battery(self, worker_name: str, name: str) -> Dict:
+        """
+        POST {base}/battery {name} on `worker_name`. Never raises. Returns the
+        worker's reading fields, or {'battery_error': str} on any failure.
+        """
+        worker = (self.worker_registry.get(worker_name)
+                  if self.worker_registry is not None else None)
+        if worker is None:
+            return {'battery_error': f'unknown worker {worker_name}'}
+        try:
+            resp = requests.post(f'{worker.base_url}/battery',
+                                 json={'name': name},
+                                 headers=self._agent_headers(),
+                                 timeout=BATTERY_READ_TIMEOUT)
+        except requests.RequestException as exc:
+            return {'battery_error': f'unreachable: {exc.__class__.__name__}'}
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            payload = {}
+        if resp.status_code // 100 != 2:
+            return {'battery_error': str(payload.get('error')
+                                         or f'HTTP {resp.status_code}')}
+        return payload
+
+    def start_battery_sweep(self, robots: List[Dict]) -> Optional[BatterySweep]:
+        """
+        Read the battery of every scanned robot whose cache entry is stale, on
+        its best_worker. Returns the running sweep (an already running one is
+        kept, never doubled), or the last sweep if nothing needs reading.
+        """
+        with self._battery_lock:
+            sweep = self._battery_sweep
+            if sweep is not None and sweep.running:
+                return sweep
+            todo = [(r['name'], r['best_worker']) for r in robots
+                    if r.get('best_worker')
+                    and not self._battery_cache.is_fresh(r['name'])]
+            if not todo:
+                return sweep
+            sweep = BatterySweep(uuid.uuid4().hex[:8], todo,
+                                 read=self._agent_battery,
+                                 cache=self._battery_cache)
+            self._battery_sweep = sweep
+        print(f'[battery] sweep {sweep.sweep_id}: {len(todo)} robot(s)')
+        sweep.start()
+        return sweep
+
+    def cancel_battery_sweep(self):
+        with self._battery_lock:
+            sweep = self._battery_sweep
+        if sweep is not None and sweep.running:
+            print(f'[battery] cancelling sweep {sweep.sweep_id}')
+            sweep.cancel()
+
+    def battery_snapshot(self) -> Dict:
+        """Latest sweep progress + battery fields of its robots."""
+        with self._battery_lock:
+            sweep = self._battery_sweep
+        if sweep is None:
+            return {'battery_sweep': None, 'robots': {}}
+        return {'battery_sweep': sweep.snapshot(),
+                'robots': {n: robot_fields(n, self._battery_cache, sweep)
+                           for n in sweep.names}}
+
+    def scan_nearby(self, duration: float, battery: bool = False) -> Dict:
         """
         Fan a BLE scan out to every registered worker concurrently and merge
         the results. A busy/failing/unreachable worker is reported in
         `workers` and never fails the scan. Units already deployed or in the
-        fleet roster are dropped.
+        fleet roster are dropped. With `battery`, a battery sweep of the
+        stale robots starts in the background and every robot carries its
+        cached battery fields (see battery_sweep.robot_fields).
         """
         duration = min(max(float(duration), SCAN_MIN_SEC), SCAN_MAX_SEC)
         if self.worker_registry is None:
@@ -1759,13 +1843,21 @@ class SpheroInstanceManager:
         exclude = set(self.instances)
         if self.fleet_node is not None:
             exclude |= set(self.fleet_node.robots)
-        return {
+        robots = merge_scan_results(results, exclude)
+        out = {
             'registry_loaded': True,
             'duration_s': duration,
-            'robots': merge_scan_results(results, exclude),
+            'robots': robots,
             'workers': [{k: r[k] for k in ('name', 'ok', 'busy', 'error')}
                         for r in results],
         }
+        if battery:
+            sweep = self.start_battery_sweep(robots)
+            for robot in robots:
+                robot.update(robot_fields(robot['name'], self._battery_cache,
+                                          sweep))
+            out['battery_sweep'] = sweep.snapshot() if sweep else None
+        return out
 
     def get_instance(self, sphero_name: str) -> Optional[Dict]:
         """Get information about a specific Sphero instance."""
@@ -1836,13 +1928,23 @@ def get_workers():
 def scan_nearby():
     """BLE scan across all workers: advertising, not-yet-deployed Spheros.
 
-    Query: duration (s, default 4, clamped 1-10). Always 200 once the scan
-    ran; per-worker busy/error state is in `workers`.
+    Query: duration (s, default 4, clamped 1-10); battery (default 1; 0 =
+    no battery sweep). Always 200 once the scan ran; per-worker busy/error
+    state is in `workers`. With battery, poll GET /api/scan/battery.
     """
     duration = request.args.get('duration', SCAN_DEFAULT_SEC, type=float)
     if duration is None or duration != duration:  # bad parse / NaN
         duration = SCAN_DEFAULT_SEC
-    return jsonify({'success': True, **manager.scan_nearby(duration)})
+    battery = request.args.get('battery', '1').strip().lower() not in (
+        '0', 'false', 'no')
+    return jsonify({'success': True,
+                    **manager.scan_nearby(duration, battery=battery)})
+
+
+@app.route('/api/scan/battery', methods=['GET'])
+def scan_battery():
+    """Battery sweep progress + per-robot battery fields (poll target)."""
+    return jsonify({'success': True, **manager.battery_snapshot()})
 
 
 @app.route('/api/scan_groups', methods=['GET'])

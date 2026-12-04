@@ -210,10 +210,12 @@ def test_scan_route_passes_duration_and_defaults_bad_input():
                            return_value={'robots': [], 'workers': []}) as scan:
         r = client.get('/api/scan?duration=6')
         assert r.status_code == 200 and r.get_json()['success'] is True
-        scan.assert_called_with(6.0)
+        scan.assert_called_with(6.0, battery=True)
         client.get('/api/scan?duration=abc')
-        scan.assert_called_with(webapp.SCAN_DEFAULT_SEC)
+        scan.assert_called_with(webapp.SCAN_DEFAULT_SEC, battery=True)
         client.get('/api/scan?duration=nan')
-        scan.assert_called_with(webapp.SCAN_DEFAULT_SEC)
+        scan.assert_called_with(webapp.SCAN_DEFAULT_SEC, battery=True)
         client.get('/api/scan')
-        scan.assert_called_with(webapp.SCAN_DEFAULT_SEC)
+        scan.assert_called_with(webapp.SCAN_DEFAULT_SEC, battery=True)
+        client.get('/api/scan?battery=0')
+        scan.assert_called_with(webapp.SCAN_DEFAULT_SEC, battery=False)

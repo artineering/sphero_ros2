@@ -124,12 +124,20 @@ def _identity_calibration():
 
 
 def test_tick_publishes_pose_for_locked_tracker():
+    from kinect_field_tracking.sources import SimSource
+    from kinect_field_tracking.detection import Intrinsics, DetectConfig
     rclpy.init()
     node = None
     try:
-        node = FieldTrackerNode()  # source defaults to sim
+        node = FieldTrackerNode()  # subscribes to capture topics; no own source
         node._apply_calibration(_identity_calibration())
-        node._heightmap = node._source.baseline()
+
+        # The tracker now consumes depth from the capture topic. Synthesize a
+        # frame with a local SimSource and inject it into the tracker's cache.
+        sim = SimSource(Intrinsics(), DetectConfig(), n_spheres=2, seed=0)
+        node._heightmap = sim.baseline()
+        depth = sim.get_depth().astype(np.float32)
+        node._latest_depth = (depth, 1.0)
 
         # inject a locked tracker + capture its published poses
         name = 'SB-TEST'

@@ -12,6 +12,7 @@ This workspace contains the ROS2 packages for multi-robot Sphero control, UWB po
   - `sphero_instance_device_controller_node.py` - Low-level commands
   - `sphero_instance_task_controller_node.py` - High-level tasks
   - `sphero_instance_statemachine_controller_node.py` - State machine
+  - `sphero_instance_recorder_node.py` - Run recorder (rosbag, mcap). Services `sphero/<name>/recorder/{configure_run,start_run,end_run,publish_run}` (`ConfigureRun.srv` takes an optional `run_id`; the rest are `std_srvs/Trigger`). Records `/sphero/<name>/*` + `/localization/<name>/*` to `~/sphero_runs` on the worker's microSD; `publish_run` moves the bag to `recordings/runs/[<run_id>/]` on the rpi5 SSD. A `/fleet/policy` with `record: true` configures+starts every member's recorder with a shared run id and ends+publishes on revoke. `mode:=central` (launched by `overhead_tracking.launch.py`) records `/overhead_tracker_node/*`, `/localization/*` and `/fleet/policy` straight into `recordings/runs/<run_id>/`.
 - **Required parameter:** `sphero_name` (e.g., "SB-3660")
 - **Key insight:** Includes collision detection patching via `spherov2_collision_patch.py`
 

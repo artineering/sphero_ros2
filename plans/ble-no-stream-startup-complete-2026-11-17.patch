@@ -1,0 +1,655 @@
+diff --git a/src/sphero_instance_controller/sphero_instance_controller/core/sphero/sphero.py b/src/sphero_instance_controller/sphero_instance_controller/core/sphero/sphero.py
+index 98ba43a..1ab4c09 100644
+--- a/src/sphero_instance_controller/sphero_instance_controller/core/sphero/sphero.py
++++ b/src/sphero_instance_controller/sphero_instance_controller/core/sphero/sphero.py
+@@ -726,15 +726,19 @@ class Sphero:
+         """
+         return self.state.update_battery_from_device()
+ 
+-    def update_sensors(self) -> bool:
++    def update_sensors(self, streamed: bool = True) -> bool:
+         """
+         Update sensor data from the device.
+ 
++        Args:
++            streamed: False when the sensor stream is off: stream-fed values
++                (orientation, accel, gyro, location, velocity) are skipped.
++
+         Returns:
+             True if successful, False otherwise
+         """
+         try:
+-            self.state.update_from_device()
++            self.state.update_from_device(streamed=streamed)
+ 
+             # Update internal state tracking
+             self._current_heading = self.state.get('motion', 'heading', 0)
+diff --git a/src/sphero_instance_controller/sphero_instance_controller/core/sphero/state.py b/src/sphero_instance_controller/sphero_instance_controller/core/sphero/state.py
+index 686084b..f122daf 100644
+--- a/src/sphero_instance_controller/sphero_instance_controller/core/sphero/state.py
++++ b/src/sphero_instance_controller/sphero_instance_controller/core/sphero/state.py
+@@ -607,12 +607,14 @@ class SpheroState:
+ 
+         return result
+ 
+-    def update_from_device(self):
++    def update_from_device(self, streamed=True):
+         """
+         Update the state by querying the Sphero device.
+ 
+         This method queries all available sensors from the Sphero API
+-        and updates the internal state accordingly.
++        and updates the internal state accordingly. streamed=False (sensor
++        stream off) skips orientation / accelerometer / gyroscope / device
++        location / velocity and keeps only commanded motion and LED values.
+ 
+         Returns:
+             bool: True if update was successful, False if no API available
+@@ -626,70 +628,74 @@ class SpheroState:
+         except ImportError:
+             PacketDecodingException = Exception
+ 
+-        # Query orientation from device
+-        try:
+-            orientation = self._api.get_orientation()
+-            self.set('orientation', orientation.get('pitch', 0.0), 'pitch')
+-            self.set('orientation', orientation.get('roll', 0.0), 'roll')
+-            self.set('orientation', orientation.get('yaw', 0.0), 'yaw')
+-        except PacketDecodingException:
+-            pass  # Bluetooth packet collision - skip this update
+-        except Exception:
+-            pass  # Silent fail - sensor may not be available
+-
+-        # Query accelerometer from device
+-        try:
+-            accel = self._api.get_acceleration()
+-            self.set('accelerometer', accel.get('x', 0.0), 'x')
+-            self.set('accelerometer', accel.get('y', 0.0), 'y')
+-            self.set('accelerometer', accel.get('z', 0.0), 'z')
+-        except PacketDecodingException:
+-            pass  # Bluetooth packet collision - skip this update
+-        except Exception:
+-            pass
++        # Stream-fed values (SpheroEduAPI caches them from the sensor stream).
++        # With no stream they would be frozen, so they are left untouched
++        # (0 unless a stream ever ran) rather than republished as live.
++        if streamed:
++            # Query orientation from device
++            try:
++                orientation = self._api.get_orientation()
++                self.set('orientation', orientation.get('pitch', 0.0), 'pitch')
++                self.set('orientation', orientation.get('roll', 0.0), 'roll')
++                self.set('orientation', orientation.get('yaw', 0.0), 'yaw')
++            except PacketDecodingException:
++                pass  # Bluetooth packet collision - skip this update
++            except Exception:
++                pass  # Silent fail - sensor may not be available
+ 
+-        # Query gyroscope from device
+-        try:
+-            gyro = self._api.get_gyroscope()
+-            self.set('gyroscope', gyro.get('x', 0.0), 'x')
+-            self.set('gyroscope', gyro.get('y', 0.0), 'y')
+-            self.set('gyroscope', gyro.get('z', 0.0), 'z')
+-        except PacketDecodingException:
+-            pass  # Bluetooth packet collision - skip this update
+-        except Exception:
+-            pass
++            # Query accelerometer from device
++            try:
++                accel = self._api.get_acceleration()
++                self.set('accelerometer', accel.get('x', 0.0), 'x')
++                self.set('accelerometer', accel.get('y', 0.0), 'y')
++                self.set('accelerometer', accel.get('z', 0.0), 'z')
++            except PacketDecodingException:
++                pass  # Bluetooth packet collision - skip this update
++            except Exception:
++                pass
+ 
+-        # Query location from device if we are using the sphero's internal localization
+-        if not self.external_localization:
++            # Query gyroscope from device
+             try:
+-                location = self._api.get_location()
+-                device_x = location.get('x', 0.0)
+-                device_y = location.get('y', 0.0)
+-
+-                # Apply position offset (for reset_aim functionality)
+-                # This makes position relative to our coordinate system origin
+-                new_x = device_x - self._position_offset_x
+-                new_y = device_y - self._position_offset_y
+-
+-                # Only update position if change exceeds threshold (reduces noise)
+-                if self._should_update_position(new_x, new_y):
+-                    self.set('position', new_x, 'x')
+-                    self.set('position', new_y, 'y')
+-                    self._last_published_position = (new_x, new_y)
++                gyro = self._api.get_gyroscope()
++                self.set('gyroscope', gyro.get('x', 0.0), 'x')
++                self.set('gyroscope', gyro.get('y', 0.0), 'y')
++                self.set('gyroscope', gyro.get('z', 0.0), 'z')
+             except PacketDecodingException:
+                 pass  # Bluetooth packet collision - skip this update
+             except Exception:
+                 pass
+ 
+-        # Query velocity from device
+-        try:
+-            velocity = self._api.get_velocity()
+-            self.set('velocity', velocity.get('x', 0.0), 'x')
+-            self.set('velocity', velocity.get('y', 0.0), 'y')
+-        except PacketDecodingException:
+-            pass  # Bluetooth packet collision - skip this update
+-        except Exception:
+-            pass
++            # Query location from device if we are using the sphero's internal localization
++            if not self.external_localization:
++                try:
++                    location = self._api.get_location()
++                    device_x = location.get('x', 0.0)
++                    device_y = location.get('y', 0.0)
++
++                    # Apply position offset (for reset_aim functionality)
++                    # This makes position relative to our coordinate system origin
++                    new_x = device_x - self._position_offset_x
++                    new_y = device_y - self._position_offset_y
++
++                    # Only update position if change exceeds threshold (reduces noise)
++                    if self._should_update_position(new_x, new_y):
++                        self.set('position', new_x, 'x')
++                        self.set('position', new_y, 'y')
++                        self._last_published_position = (new_x, new_y)
++                except PacketDecodingException:
++                    pass  # Bluetooth packet collision - skip this update
++                except Exception:
++                    pass
++
++            # Query velocity from device
++            try:
++                velocity = self._api.get_velocity()
++                self.set('velocity', velocity.get('x', 0.0), 'x')
++                self.set('velocity', velocity.get('y', 0.0), 'y')
++            except PacketDecodingException:
++                pass  # Bluetooth packet collision - skip this update
++            except Exception:
++                pass
+ 
+         # Query heading from device
+         try:
+diff --git a/src/sphero_instance_controller/sphero_instance_controller/sphero_instance_device_controller_node.py b/src/sphero_instance_controller/sphero_instance_controller/sphero_instance_device_controller_node.py
+index b47fc5a..46a9301 100755
+--- a/src/sphero_instance_controller/sphero_instance_controller/sphero_instance_device_controller_node.py
++++ b/src/sphero_instance_controller/sphero_instance_controller/sphero_instance_device_controller_node.py
+@@ -95,6 +95,12 @@ BLE_LIVENESS_FAIL_THRESHOLD = _env_int('SPHERO_BLE_LIVENESS_FAIL_THRESHOLD', 3)
+ # default). A packet younger than this proves the link is alive, so the probe
+ # skips its round trip; only a quiet stream falls back to check_link().
+ BLE_STREAM_FRESH_SEC = _env_float('SPHERO_BLE_STREAM_FRESH_SEC', 1.5)
++# With no sensor stream (sensor_stream 'none', the default) there are no packets
++# to prove liveness. Drops are caught by spherov2's disconnect listener (0.26 s in
++# the 0.13.0 qualification, link-layer supervision timeout, no app traffic
++# needed); the probe is only a backstop for a link BlueZ never reports, so it
++# runs this rarely instead of every LIVENESS_PERIOD.
++BLE_LIVENESS_PERIOD_NO_STREAM = _env_float('SPHERO_BLE_LIVENESS_PERIOD_NO_STREAM', 15.0)
+ 
+ # Per-host BLE quiet gate. A freshly (re)connected robot stays BLE-quiet
+ # (stream stopped, no LEDs / battery reads / liveness round trips) until no
+@@ -134,9 +140,14 @@ BLE_HOLD_KEEPALIVE = _env_float('SPHERO_BLE_HOLD_KEEPALIVE', 30.0)
+ # come from the env so the spawn chain (worker agent / webserver -> websocket
+ # server -> this node) passes them through, like the SPHERO_BLE_* tunables.
+ # ['default'] leaves spherov2's own stream (every sensor, 150 ms) untouched; an
+-# empty list can't be passed with -p (ROS2 rejects `[]`), hence the name.
++# empty list can't be passed with -p (ROS2 rejects `[]`), hence the names.
++# ['none'] (the default; localization comes from the overhead camera) stops the
++# stream inside the connect lock and never restarts it: /sensors then carries
++# only battery (heartbeat reads), commanded motion and the external position;
++# orientation / accel / gyro / velocity stay 0.
+ SENSOR_STREAM_KEEP_DEFAULT = 'default'
+-SENSOR_STREAM = _env_list('SPHERO_SENSOR_STREAM', ['attitude'])
++SENSOR_STREAM_OFF = 'none'
++SENSOR_STREAM = _env_list('SPHERO_SENSOR_STREAM', [SENSOR_STREAM_OFF])
+ SENSOR_STREAM_INTERVAL_MS = _env_int('SPHERO_SENSOR_STREAM_INTERVAL_MS', 500)
+ # While reconnecting, /status repeats 'reconnecting' this often so a webserver
+ # that starts late still learns the state.
+@@ -337,20 +348,30 @@ def _stream_is_managed(robot, wanted, interval_ms) -> bool:
+ 
+ def quiet_sensor_stream(robot, wanted, interval_ms) -> bool:
+     """
+-    Stop the full stream SpheroEduAPI.__enter__ just started (quiet gate).
++    Stop the full stream SpheroEduAPI.__enter__ just started.
+ 
+     Called inside ble_connect_lock, so these writes can't overlap a
+-    neighbour's scan+connect. Only when the node will restart a trimmed
+-    stream at gate release; otherwise the stream is left alone. Never raises.
++    neighbour's scan+connect. With sensor_stream ['none'] the stream is
++    stopped for good (gate or not). Otherwise only when the quiet gate is on
++    and the node will restart a trimmed stream at gate release; else the
++    stream is left alone. Never raises.
+     """
+-    if not BLE_QUIET_GATE or not _stream_is_managed(robot, wanted, interval_ms):
++    stream_off = wanted == [SENSOR_STREAM_OFF]
++    if not stream_off and (not BLE_QUIET_GATE
++                           or not _stream_is_managed(robot, wanted, interval_ms)):
++        return False
++    control = getattr(robot, 'sensor_control', None)
++    if control is None:
+         return False
+     try:
+-        robot.sensor_control.disable_all()
++        control.disable_all()
+     except Exception as e:
+         print(f'[ble-gate] could not stop the sensor stream: {e}')
+         return False
+-    print('[ble-gate] sensor stream stopped until the quiet gate releases')
++    if stream_off:
++        print('[ble-gate] sensor stream stopped (sensor_stream=none: stays off)')
++    else:
++        print('[ble-gate] sensor stream stopped until the quiet gate releases')
+     return True
+ 
+ 
+@@ -403,7 +424,8 @@ class SpheroInstanceDeviceController(Node):
+         self.sensor_stream_interval_ms = self.get_parameter('sensor_stream_interval_ms').value
+         # Fewer than 2 packets per freshness window: one lost packet sends the
+         # liveness probe back to round trips (still correct, just not free).
+-        if (self.sensor_stream != [SENSOR_STREAM_KEEP_DEFAULT]
++        self._stream_on = self.sensor_stream != [SENSOR_STREAM_OFF]
++        if (self._stream_on and self.sensor_stream != [SENSOR_STREAM_KEEP_DEFAULT]
+                 and self.sensor_stream_interval_ms > BLE_STREAM_FRESH_SEC * 500):
+             self.get_logger().warning(
+                 f'sensor_stream_interval_ms={self.sensor_stream_interval_ms} is more '
+@@ -447,6 +469,9 @@ class SpheroInstanceDeviceController(Node):
+         self._attach_stream_listener()
+         # Per-host quiet gate (see BLE_QUIET_GATE); set by _quiet_gate_enter.
+         self._quiet_hold = False
++        # /status startup_complete: True once the post-connect setup
++        # (_start_transmitting) has run for the current link.
++        self._startup_complete = False
+         self._hold_t0 = None
+         self._settle_t0 = None
+         self._gate_view = ('none', ())
+@@ -475,8 +500,12 @@ class SpheroInstanceDeviceController(Node):
+         # Create timers
+         self.sensor_timer = self.create_timer(self.sensor_period, self.publish_sensors)
+ 
+-        self.liveness_timer = self.create_timer(
+-            BLE_LIVENESS_PERIOD, self._ble_liveness_probe)
++        liveness_period = self._liveness_period()
++        self.liveness_timer = self.create_timer(liveness_period, self._ble_liveness_probe)
++        if not self._stream_on:
++            self.get_logger().info(
++                f'Sensor stream: off (sensor_stream=none); drops via the disconnect '
++                f'listener, liveness probe every {liveness_period:.0f} s')
+ 
+         if self.heartbeat_rate > 0:
+             self.heartbeat_timer = self.create_timer(self.heartbeat_rate, self.publish_heartbeat)
+@@ -501,11 +530,28 @@ class SpheroInstanceDeviceController(Node):
+         # refreshed and re-announced at release).
+         self.publish_connection_state('connected')
+ 
++    def _liveness_period(self):
++        """Probe period: fast while stream packets can prove liveness, slow without."""
++        return BLE_LIVENESS_PERIOD if self._stream_on else BLE_LIVENESS_PERIOD_NO_STREAM
++
+     def _start_transmitting(self):
+-        """Run the post-connect BLE setup: trimmed stream, LEDs + arrow, battery."""
+-        self._apply_sensor_stream()
+-        self._apply_initial_leds()
+-        self.sphero.update_battery()
++        """Run the post-connect BLE setup: stream (if any), LEDs + arrow, battery.
++
++        Marks startup_complete when done, whether or not every step worked:
++        the webserver uses it to pace releases, so it must never stick at False.
++        """
++        t0 = time.monotonic()
++        try:
++            self._apply_sensor_stream()
++            self._apply_initial_leds()
++            self.sphero.update_battery()
++        except Exception as e:
++            self.get_logger().error(f'[ble-gate] {self.sphero_name} startup setup failed: {e}')
++        finally:
++            self._startup_complete = True
++        self.get_logger().info(
++            f'[ble-gate] t={_epoch():.3f} {self.sphero_name} startup complete in '
++            f'{time.monotonic() - t0:.1f} s')
+ 
+     def _quiet_gate_enter(self):
+         """
+@@ -520,6 +566,7 @@ class SpheroInstanceDeviceController(Node):
+             return
+         now = time.monotonic()
+         self._quiet_hold = True
++        self._startup_complete = False
+         self._hold_t0 = now
+         self._last_keepalive = None
+         if self._fleet_hold:
+@@ -583,6 +630,9 @@ class SpheroInstanceDeviceController(Node):
+         self.get_logger().info(
+             f'[ble-gate] {self.sphero_name} released (reason={reason}, '
+             f'source={self._gate_view[0]}) after {waited:.1f} s')
++        # holding:false goes out BEFORE the (multi-second) setup, then
++        # startup_complete:true once it has finished.
++        self.publish_connection_state('connected')
+         self._start_transmitting()
+         self.publish_connection_state('connected')
+ 
+@@ -1181,7 +1231,7 @@ class SpheroInstanceDeviceController(Node):
+             return
+         try:
+             # Update sensors from device
+-            self.sphero.update_sensors()
++            self.sphero.update_sensors(streamed=self._stream_on)
+ 
+             # Publish complete state as JSON
+             state_msg = String()
+@@ -1258,6 +1308,9 @@ class SpheroInstanceDeviceController(Node):
+             'is_healthy': self.sphero.is_healthy(),
+             # BLE quiet gate holding (connected, stream/LEDs deferred).
+             'holding': bool(self._quiet_hold),
++            # Post-connect setup (LEDs, arrow, battery) finished for this link;
++            # False while holding, during that setup and while reconnecting.
++            'startup_complete': bool(self._startup_complete),
+             # Worker-agent spawn identity (SPHERO_SPAWN_ID), None if not spawned by one.
+             'spawn_id': self.spawn_id,
+         }
+@@ -1318,7 +1371,7 @@ class SpheroInstanceDeviceController(Node):
+         warning; ['default'] leaves the stream untouched.
+         """
+         wanted = self.sensor_stream
+-        if not wanted or wanted == [SENSOR_STREAM_KEEP_DEFAULT]:
++        if not wanted or wanted in ([SENSOR_STREAM_KEEP_DEFAULT], [SENSOR_STREAM_OFF]):
+             return
+         robot = self.sphero.robot
+         control = getattr(robot, 'sensor_control', None)
+@@ -1370,6 +1423,7 @@ class SpheroInstanceDeviceController(Node):
+         if self.ble_link_down:
+             return
+         self.ble_link_down = True
++        self._startup_complete = False
+         self.get_logger().error(
+             f'BLE link to {self.sphero_name} declared DOWN ({reason}); '
+             f'handing off to reconnect.')
+diff --git a/src/sphero_instance_controller/test/test_ble_liveness.py b/src/sphero_instance_controller/test/test_ble_liveness.py
+index e6686e9..19c98bb 100644
+--- a/src/sphero_instance_controller/test/test_ble_liveness.py
++++ b/src/sphero_instance_controller/test/test_ble_liveness.py
+@@ -68,6 +68,8 @@ def node(monkeypatch):
+     n._last_stream_rx = None
+     n._attach_stream_listener()
+     n.sensor_stream = ['attitude']
++    n._stream_on = True
++    n._startup_complete = False
+     n.sensor_stream_interval_ms = 500
+     n.external_location = True
+     n._arrow_rgb = (128, 0, 256)
+diff --git a/src/sphero_instance_controller/test/test_ble_no_stream_startup.py b/src/sphero_instance_controller/test/test_ble_no_stream_startup.py
+new file mode 100644
+index 0000000..2234afa
+--- /dev/null
++++ b/src/sphero_instance_controller/test/test_ble_no_stream_startup.py
+@@ -0,0 +1,170 @@
++"""
++Sensor stream off by default ('none') and the /status startup_complete flag.
++
++Reuses the rclpy-free node fixtures of test_ble_liveness / test_ble_quiet_gate.
++"""
++import json
++import os
++from unittest.mock import MagicMock
++
++import pytest
++
++pytest.importorskip('rclpy')
++
++from spherov2.toy.bolt import BOLT  # noqa: E402
++from test_ble_liveness import _streaming_toy, dev, node  # noqa: E402,F401,I201
++from test_ble_quiet_gate import (  # noqa: E402,F401,I201  (fixtures)
++    advance, fleet, gated, logs, pending, queue, queue_gated, release)
++
++
++def payloads(n):
++    return [json.loads(c.args[0].data) for c in n.status_pub.publish.call_args_list]
++
++
++# ----- no sensor stream -----
++
++def test_default_stream_is_none():
++    if 'SPHERO_SENSOR_STREAM' not in os.environ:
++        assert dev.SENSOR_STREAM == ['none']
++
++
++@pytest.mark.parametrize('gate', [True, False])
++def test_none_stops_stream_in_lock_even_without_gate(monkeypatch, gate):
++    monkeypatch.setattr(dev, 'BLE_QUIET_GATE', gate)
++    toy = _streaming_toy(BOLT)
++    assert dev.quiet_sensor_stream(toy, ['none'], 500)
++    assert toy.set_sensor_streaming_mask.call_args.args[2] == 0
++
++
++def test_none_never_reenables_stream(node):  # noqa: F811
++    node.sensor_stream = ['none']
++    node._stream_on = False
++    toy = _streaming_toy(BOLT)
++    node.sphero.robot = toy
++    node._apply_sensor_stream()
++    toy.set_sensor_streaming_mask.assert_not_called()
++
++
++def test_liveness_period_slow_without_stream(node, monkeypatch):  # noqa: F811
++    monkeypatch.setattr(dev, 'BLE_LIVENESS_PERIOD', 1.0)
++    monkeypatch.setattr(dev, 'BLE_LIVENESS_PERIOD_NO_STREAM', 15.0)
++    assert node._liveness_period() == 1.0
++    node._stream_on = False
++    assert node._liveness_period() == 15.0
++
++
++def test_no_stream_sensors_publish_zeros_not_stale_cache(node):  # noqa: F811
++    node._stream_on = False
++    api = node.sphero.api
++    api.get_orientation.return_value = {'pitch': 5.0, 'roll': 6.0, 'yaw': 123.0}
++    api.get_acceleration.return_value = {'x': 1.0, 'y': 1.0, 'z': 1.0}
++    api.get_gyroscope.return_value = {'x': 2.0, 'y': 2.0, 'z': 2.0}
++    api.get_velocity.return_value = {'x': 3.0, 'y': 3.0}
++    api.get_heading.return_value = 90
++    api.get_speed.return_value = 0
++    api.get_main_led.return_value = {'red': 0, 'green': 0, 'blue': 0}
++    node.sphero.robot.is_connected = True
++    node.publish_sensors()
++    state = node.sphero.state
++    assert state.orientation.yaw == 0.0 and state.accelerometer.x == 0.0
++    assert state.gyroscope.x == 0.0 and state.velocity.x == 0.0
++    assert state.get('motion', 'heading') == 90  # commanded, not streamed
++    api.get_orientation.assert_not_called()
++    published = json.loads(node.state_pub.publish.call_args.args[0].data)
++    assert published['orientation']['yaw'] == 0.0
++
++
++def test_stream_on_still_reads_stream_values(node):  # noqa: F811
++    api = node.sphero.api
++    api.get_orientation.return_value = {'pitch': 0.0, 'roll': 0.0, 'yaw': 45.0}
++    node.sphero.robot.is_connected = True
++    node.publish_sensors()
++    assert node.sphero.state.orientation.yaw == 45.0
++
++
++# ----- startup_complete -----
++
++def test_status_carries_startup_complete(node):  # noqa: F811
++    node.publish_connection_state('connected')
++    assert payloads(node)[-1]['startup_complete'] is False
++
++
++def test_release_publishes_holding_false_before_startup(gated):  # noqa: F811
++    n = gated.node
++    order = []
++    n._apply_initial_leds = MagicMock(side_effect=lambda: order.append(
++        ('leds', payloads(n)[-1]['holding'], payloads(n)[-1]['startup_complete'])))
++    n._quiet_gate_enter()
++    assert payloads(n) == [] or payloads(n)[-1]['holding'] is True
++    advance(gated, 3.0)
++    assert not n._quiet_hold
++    # holding:false was already published when the LED setup ran ...
++    assert order == [('leds', False, False)]
++    # ... and startup_complete:true follows once it is done.
++    last = payloads(n)[-1]
++    assert last['connection_state'] == 'connected'
++    assert last['holding'] is False and last['startup_complete'] is True
++    n.publish_heartbeat()
++    assert payloads(n)[-1]['startup_complete'] is True
++    assert any('startup complete in' in m for m in logs(n))
++
++
++def test_startup_complete_even_if_setup_fails(gated):  # noqa: F811
++    n = gated.node
++    n._apply_initial_leds = MagicMock(side_effect=RuntimeError('link gone'))
++    n._quiet_gate_enter()
++    advance(gated, 3.0)
++    assert payloads(n)[-1]['startup_complete'] is True
++    assert 'startup setup failed' in n.get_logger().error.call_args.args[0]
++
++
++def test_reconnect_resets_startup_until_its_own_release(gated):  # noqa: F811
++    n = gated.node
++    n._quiet_gate_enter()
++    advance(gated, 3.0)
++    assert n._startup_complete
++    n.mark_link_down('test')
++    assert payloads(n)[-1]['connection_state'] == 'reconnecting'
++    assert payloads(n)[-1]['startup_complete'] is False
++    n.rebind_connection(MagicMock(), MagicMock())
++    assert payloads(n)[-1]['holding'] is True
++    assert payloads(n)[-1]['startup_complete'] is False
++    advance(gated, 0.5)
++    advance(gated, 3.0)
++    assert payloads(n)[-1]['startup_complete'] is True
++    n.stop_reconnect_beacon()
++
++
++def test_gate_disabled_marks_startup_complete(gated, monkeypatch):  # noqa: F811
++    monkeypatch.setattr(dev, 'BLE_QUIET_GATE', False)
++    n = gated.node
++    n._quiet_gate_enter()
++    n.publish_connection_state('connected')
++    assert payloads(n)[-1]['startup_complete'] is True
++    assert payloads(n)[-1]['holding'] is False
++
++
++def test_fleet_release_publishes_holding_false_then_startup(fleet):  # noqa: F811
++    n = fleet.node
++    queue(n)
++    n._quiet_gate_enter()
++    n.publish_heartbeat()
++    assert payloads(n)[-1]['holding'] is True
++    assert payloads(n)[-1]['startup_complete'] is False
++    before = len(payloads(n))
++    release(n, ['sid-me'])
++    after = payloads(n)[before:]
++    assert [(p['holding'], p['startup_complete']) for p in after] == [
++        (False, False), (False, True)]
++
++
++def test_keepalive_only_while_holding(fleet, monkeypatch):  # noqa: F811
++    monkeypatch.setattr(dev, 'BLE_HOLD_KEEPALIVE', 30.0)
++    n = fleet.node
++    queue(n)
++    n._quiet_gate_enter()
++    release(n, ['sid-me'])
++    n.sphero.check_link.reset_mock()
++    for _ in range(10):
++        advance(fleet, 30)
++    n.sphero.check_link.assert_not_called()
+diff --git a/src/sphero_instance_controller/test/test_ble_quiet_gate.py b/src/sphero_instance_controller/test/test_ble_quiet_gate.py
+index df4f429..91666b1 100644
+--- a/src/sphero_instance_controller/test/test_ble_quiet_gate.py
++++ b/src/sphero_instance_controller/test/test_ble_quiet_gate.py
+@@ -79,6 +79,11 @@ def logs(n):
+     return [c.args[0] for c in n.get_logger().info.call_args_list]
+ 
+ 
++def released_log(n):
++    """The last 'released (...)' line (startup-complete is logged after it)."""
++    return [m for m in logs(n) if ' released (' in m][-1]
++
++
+ # ----- pending-connect marker -----
+ 
+ def test_pending_connects_tracks_marker(pending):
+@@ -161,7 +166,7 @@ def test_release_needs_queue_empty_for_whole_settle(gated):
+     assert setup_calls(n) == (1, 3, 1)
+     n.sphero.set_matrix.assert_called_once_with('arrow_right', None, 128, 0, 256)
+     assert states(n)[-1] == 'connected'
+-    assert 'released (reason=queue_empty, source=flock) after 16.5 s' in logs(n)[-1]
++    assert 'released (reason=queue_empty, source=flock) after 16.5 s' in released_log(n)
+ 
+ 
+ def test_no_pending_connects_starts_after_settle(gated):
+@@ -183,7 +188,7 @@ def test_max_hold_releases_with_timeout(gated):
+         assert n._quiet_hold
+         advance(gated, 1)
+         assert not n._quiet_hold
+-    assert 'released (reason=timeout, source=flock) after 60.0 s' in logs(n)[-1]
++    assert 'released (reason=timeout, source=flock) after 60.0 s' in released_log(n)
+     assert setup_calls(n) == (1, 3, 1)
+ 
+ 
+@@ -366,7 +371,7 @@ def test_queue_listing_only_self_releases_after_settle(queue_gated):
+     advance(queue_gated, 0.5)
+     assert not n._quiet_hold
+     assert setup_calls(n) == (1, 3, 1)
+-    assert 'released (reason=queue_empty, source=queue) after 1.0 s' in logs(n)[-1]
++    assert 'released (reason=queue_empty, source=queue) after 1.0 s' in released_log(n)
+ 
+ 
+ def test_queue_change_is_logged_once_and_readd_resets_settle(queue_gated):
+@@ -405,7 +410,7 @@ def test_no_queue_yet_stays_quiet_then_falls_back_to_flock(queue_gated):
+     advance(queue_gated, 0.5)
+     advance(queue_gated, 1.0)
+     assert not n._quiet_hold
+-    assert 'source=flock' in logs(n)[-1]
++    assert 'source=flock' in released_log(n)
+ 
+ 
+ def test_late_queue_inside_wait_takes_over(queue_gated):
+@@ -468,7 +473,7 @@ def test_queue_max_hold_times_out_at_120(queue_gated):
+     assert n._quiet_hold
+     advance(queue_gated, 10)
+     assert not n._quiet_hold
+-    assert 'released (reason=timeout, source=queue) after 120.0 s' in logs(n)[-1]
++    assert 'released (reason=timeout, source=queue) after 120.0 s' in released_log(n)
+ 
+ 
+ def test_default_hold_and_settle():
+@@ -584,7 +589,7 @@ def test_fleet_release_naming_us_releases_at_once(fleet):
+     text = logs(n)
+     assert any('fleet release (reason=deploy_complete, seq=4, match=named) after 100.0 s held'
+                in m for m in text)
+-    assert 'released (reason=fleet_deploy_complete, source=queue)' in text[-1]
++    assert 'released (reason=fleet_deploy_complete, source=queue)' in released_log(n)
+     payload = json.loads(n.status_pub.publish.call_args.args[0].data)
+     assert payload['holding'] is False
+ 
+@@ -629,7 +634,7 @@ def test_fleet_cap_releases_with_warning(fleet):
+     advance(fleet, 5)
+     assert not n._quiet_hold
+     assert 'fleet hold cap 900 s reached' in n.get_logger().warning.call_args.args[0]
+-    assert 'released (reason=fleet_cap' in logs(n)[-1]
++    assert 'released (reason=fleet_cap' in released_log(n)
+ 
+ 
+ def test_fleet_release_hands_over_to_per_host_gate(fleet):
+diff --git a/src/sphero_worker_agent/systemd/sphero-worker-agent.service b/src/sphero_worker_agent/systemd/sphero-worker-agent.service
+index 6ba9cb2..d7a6535 100644
+--- a/src/sphero_worker_agent/systemd/sphero-worker-agent.service
++++ b/src/sphero_worker_agent/systemd/sphero-worker-agent.service
+@@ -50,6 +50,11 @@ Environment=CYCLONEDDS_URI=file:///<WORKSPACE>/cyclonedds-<LAN_NIC>.xml
+ #Environment=SPHERO_BLE_FLEET_HOLD_MAX=900
+ #Environment=SPHERO_BLE_FLEET_RELEASE_SKEW=2
+ #Environment=SPHERO_BLE_HOLD_KEEPALIVE=30
++# Sensor stream: off by default (localization is the overhead camera); drops
++# are caught by the disconnect listener plus a slow liveness probe. Rollback to
++# the previous trimmed stream: SPHERO_SENSOR_STREAM=attitude.
++#Environment=SPHERO_SENSOR_STREAM=none
++#Environment=SPHERO_BLE_LIVENESS_PERIOD_NO_STREAM=15
+ #Environment=WORKER_CONNECT_QUEUE=1
+ #Environment=WORKER_CONNECT_ENTRY_TIMEOUT=150
+ #Environment=WORKER_CONNECT_FIRST_BEACON=60

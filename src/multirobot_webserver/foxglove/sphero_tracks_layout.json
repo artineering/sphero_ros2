@@ -1,0 +1,101 @@
+{
+  "configById": {
+    "3D!tracks": {
+      "cameraState": {
+        "perspective": false,
+        "distance": 3.2,
+        "phi": 0,
+        "thetaOffset": 0,
+        "target": [
+          1.22,
+          0.91,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 5000
+      },
+      "followMode": "follow-none",
+      "followTf": "field",
+      "scene": {},
+      "transforms": {},
+      "topics": {
+        "/overhead_tracker_node/arena_corners": {
+          "visible": true
+        },
+        "/overhead_tracker_node/track_markers": {
+          "visible": true
+        },
+        "/studio_script/sphero_trails": {
+          "visible": true
+        }
+      },
+      "layers": {
+        "grid": {
+          "visible": true,
+          "frameId": "field",
+          "size": 3,
+          "divisions": 30,
+          "lineWidth": 1,
+          "color": "#248eff40",
+          "position": [
+            1.5,
+            1.5,
+            0
+          ],
+          "rotation": [
+            0,
+            0,
+            0
+          ],
+          "layerId": "foxglove.Grid",
+          "order": 1
+        }
+      },
+      "imageMode": {},
+      "foxglovePanelTitle": "Field tracks (metres, top-down)"
+    },
+    "Image!camera": {
+      "imageMode": {
+        "imageTopic": "/overhead_tracker_node/camera/compressed"
+      },
+      "foxglovePanelTitle": "Overhead camera"
+    },
+    "RawMessages!state": {
+      "topicPath": "/overhead_tracker_node/state.data",
+      "foxglovePanelTitle": "Tracker state"
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {
+    "sphero-trails": {
+      "name": "sphero_trails",
+      "sourceCode": "// Sphero trails: accumulates each robot's /localization pose (CENTIMETRES)\n// into a LINE_STRIP in the 'field' frame (METRES), one colour per robot.\n// Trails reset automatically when playback jumps backwards (seek / loop).\nimport { Input, Message } from \"./types\";\n\nexport const inputs = [\"/localization/SB_0776/position\", \"/localization/SB_1E2D/position\", \"/localization/SB_2A3C/position\", \"/localization/SB_3660/position\", \"/localization/SB_54AB/position\", \"/localization/SB_58EF/position\", \"/localization/SB_5B47/position\", \"/localization/SB_6394/position\", \"/localization/SB_7DA2/position\", \"/localization/SB_AAAD/position\", \"/localization/SB_B12D/position\", \"/localization/SB_BBBE/position\", \"/localization/SB_D137/position\", \"/localization/SB_D519/position\", \"/localization/SB_DADB/position\", \"/localization/SB_E531/position\"] as const;\nexport const output = \"/studio_script/sphero_trails\";\n\nconst MIN_STEP_M = 0.01;   // add a point only after 1 cm of travel\nconst EMIT_EVERY = 8;      // publish the array every N pose messages\n\nconst PALETTE: [number, number, number][] = [\n  [0.90, 0.10, 0.29], [0.24, 0.71, 0.29], [1.00, 0.88, 0.10], [0.26, 0.39, 0.85],\n  [0.96, 0.51, 0.19], [0.57, 0.12, 0.71], [0.27, 0.94, 0.94], [0.94, 0.20, 0.90],\n  [0.74, 0.96, 0.05], [0.98, 0.75, 0.83], [0.00, 0.50, 0.50], [0.86, 0.75, 1.00],\n  [0.60, 0.39, 0.14], [1.00, 0.98, 0.78], [0.50, 0.00, 0.00], [0.67, 1.00, 0.76],\n];\n\nconst trails = new Map<string, { x: number; y: number }[]>();\nlet lastT = -1;\nlet count = 0;\n\nexport default function script(\n  event: Input<(typeof inputs)[number]>,\n): Message<\"visualization_msgs/MarkerArray\"> | undefined {\n  const t = event.receiveTime.sec + event.receiveTime.nsec * 1e-9;\n  if (t < lastT) { trails.clear(); }\n  lastT = t;\n\n  const name = event.topic.split(\"/\")[2];\n  const p = (event.message as any).pose.position;\n  const pt = { x: p.x / 100.0, y: p.y / 100.0 };\n  let tr = trails.get(name);\n  if (!tr) { tr = []; trails.set(name, tr); }\n  const last = tr[tr.length - 1];\n  if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= MIN_STEP_M) { tr.push(pt); }\n\n  if (++count % EMIT_EVERY !== 0) { return undefined; }\n\n  const markers: any[] = [];\n  const all = inputs.map((tp) => tp.split(\"/\")[2]);\n  trails.forEach((pts, n) => {\n    const [r, g, b] = PALETTE[Math.max(0, all.indexOf(n)) % PALETTE.length];\n    markers.push({\n      header: { frame_id: \"field\", stamp: event.receiveTime },\n      ns: \"trails\", id: Math.max(0, all.indexOf(n)),\n      type: 4, action: 0,                     // LINE_STRIP, ADD\n      pose: { position: { x: 0, y: 0, z: 0.002 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },\n      scale: { x: 0.008, y: 0, z: 0 },\n      color: { r, g, b, a: 0.9 },\n      lifetime: { sec: 0, nsec: 0 }, frame_locked: false,\n      points: pts.map((q) => ({ x: q.x, y: q.y, z: 0 })),\n      colors: [], text: \"\", mesh_resource: \"\", mesh_use_embedded_materials: false,\n    });\n  });\n  return { markers } as any;\n}\n"
+    }
+  },
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "first": "3D!tracks",
+    "second": {
+      "first": "Image!camera",
+      "second": "RawMessages!state",
+      "direction": "column",
+      "splitPercentage": 70
+    },
+    "direction": "row",
+    "splitPercentage": 62
+  }
+}

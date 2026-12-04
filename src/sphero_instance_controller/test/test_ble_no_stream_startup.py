@@ -53,35 +53,6 @@ def test_liveness_period_slow_without_stream(node, monkeypatch):  # noqa: F811
     assert node._liveness_period() == 15.0
 
 
-def test_no_stream_sensors_publish_zeros_not_stale_cache(node):  # noqa: F811
-    node._stream_on = False
-    api = node.sphero.api
-    api.get_orientation.return_value = {'pitch': 5.0, 'roll': 6.0, 'yaw': 123.0}
-    api.get_acceleration.return_value = {'x': 1.0, 'y': 1.0, 'z': 1.0}
-    api.get_gyroscope.return_value = {'x': 2.0, 'y': 2.0, 'z': 2.0}
-    api.get_velocity.return_value = {'x': 3.0, 'y': 3.0}
-    api.get_heading.return_value = 90
-    api.get_speed.return_value = 0
-    api.get_main_led.return_value = {'red': 0, 'green': 0, 'blue': 0}
-    node.sphero.robot.is_connected = True
-    node.publish_sensors()
-    state = node.sphero.state
-    assert state.orientation.yaw == 0.0 and state.accelerometer.x == 0.0
-    assert state.gyroscope.x == 0.0 and state.velocity.x == 0.0
-    assert state.get('motion', 'heading') == 90  # commanded, not streamed
-    api.get_orientation.assert_not_called()
-    published = json.loads(node.state_pub.publish.call_args.args[0].data)
-    assert published['orientation']['yaw'] == 0.0
-
-
-def test_stream_on_still_reads_stream_values(node):  # noqa: F811
-    api = node.sphero.api
-    api.get_orientation.return_value = {'pitch': 0.0, 'roll': 0.0, 'yaw': 45.0}
-    node.sphero.robot.is_connected = True
-    node.publish_sensors()
-    assert node.sphero.state.orientation.yaw == 45.0
-
-
 # ----- startup_complete -----
 
 def test_status_carries_startup_complete(node):  # noqa: F811

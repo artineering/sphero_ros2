@@ -7,9 +7,29 @@ spawn, tear down, and inspect Sphero instance trees on that worker over HTTP.
 It runs the existing
 `ros2 run sphero_instance_controller sphero_instance_websocket_server.py`
 invocation locally (the 3 controllers self-launch unchanged), injects the
-CycloneDDS env into every spawned process, captures per-Sphero logs, and tears
-down the whole process group cleanly (`SIGTERM` -> `SIGKILL` after a timeout)
-so BLE links release deterministically.
+CycloneDDS env into every spawned process, captures per-Sphero logs, and owns
+teardown so BLE links release deterministically and nothing is orphaned.
+
+### Teardown
+
+The websocket server starts each controller in its own process group, so
+killing the server's group alone can leave controllers running (server killed
+mid-stop, or crashed). The agent therefore tracks a tree by its
+`SPHERO_SPAWN_ID` env marker, which every descendant inherits, and finds its
+processes via `/proc/<pid>/environ`:
+
+1. `DELETE /spawn/<name>`: SIGTERM the server's group (the server stops its
+   controllers in order, device controller first) and SIGKILL it after 10 s.
+   Then SIGTERM every process still carrying the spawn id, and SIGKILL any
+   that remain after 5 s.
+2. Every 5 s the agent sweeps trees whose server exited on its own. The entry
+   stays on `/status` as `alive: false` until the coordinator DELETEs it.
+3. On startup the agent kills any process carrying a spawn id. These are
+   leftovers from an earlier agent run.
+
+Only individual PIDs with the marker are signalled; no `pkill` patterns. A
+child that is spawned with a scrubbed environment (`env={}`) would escape this,
+so keep children inheriting the environment.
 
 ## API (bearer-token auth on every route)
 

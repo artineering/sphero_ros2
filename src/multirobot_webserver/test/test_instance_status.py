@@ -148,14 +148,29 @@ def test_instance_detail_stage_and_holding():
         fleet_node=types.SimpleNamespace(robots={'SB-TEST': entry}))
     detail = SpheroInstanceManager._instance_detail
     assert detail(mgr, 'SB-TEST', 'connecting') == {
-        'stage': 'initializing', 'holding': False, 'startup_complete': False}
+        'stage': 'initializing', 'holding': False, 'startup_complete': False,
+        'battery': None}
     entry.update(link_state='connected', holding=True)
     assert detail(mgr, 'SB-TEST', 'running') == {
-        'stage': None, 'holding': True, 'startup_complete': False}
+        'stage': None, 'holding': True, 'startup_complete': False,
+        'battery': None}
     entry.update(holding=False, startup_complete=True)
     assert detail(mgr, 'SB-TEST', 'running')['startup_complete'] is True
     entry.update(link_state='connecting',
                  link_state_at=now - HEARTBEAT_FRESH_SEC - 5.0)
     assert detail(mgr, 'SB-TEST', 'failed')['stage'] is None
     assert detail(mgr, 'SB-UNKNOWN', 'running') == {
-        'stage': None, 'holding': False, 'startup_complete': False}
+        'stage': None, 'holding': False, 'startup_complete': False,
+        'battery': None}
+
+
+def test_instance_detail_battery_only_while_running():
+    entry = {'battery': None}
+    mgr = types.SimpleNamespace(
+        fleet_node=types.SimpleNamespace(robots={'SB-TEST': entry}))
+    detail = SpheroInstanceManager._instance_detail
+    assert detail(mgr, 'SB-TEST', 'running')['battery'] is None  # not read
+    entry['battery'] = 35
+    assert detail(mgr, 'SB-TEST', 'running')['battery'] == 35
+    for status in ('connecting', 'reconnecting', 'disconnected', 'failed'):
+        assert detail(mgr, 'SB-TEST', status)['battery'] is None

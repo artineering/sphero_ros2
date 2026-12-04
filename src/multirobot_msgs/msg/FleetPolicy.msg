@@ -13,3 +13,8 @@ ProximityCue  proximity
 # zero (now <= 0.0 OR start_offset <= 0) => start immediately (back-compat).
 float64  now                  # coordinator epoch, seconds since Unix epoch; 0 = unset
 float64  start_offset         # seconds after `now` at which the cue fires; 0 = immediate
+# Recording (optional). true => every member's recorder and the central
+# recorder record this policy as one run, id '<policy_id>_<UTC header.stamp, else now>'
+# (one of them must be set). Bags land in recordings/runs/<run id>/. Revoking,
+# record=false, or a re-broadcast with a new stamp ends the run.
+bool     record

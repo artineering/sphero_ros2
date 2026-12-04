@@ -1,0 +1,5 @@
+string run_id      # shared run id (bag goes under <run_id>/); empty => standalone bag
+---
+bool success
+string message
+string bag_path    # local bag directory on success
